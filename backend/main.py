@@ -75,6 +75,9 @@ async def _startup_logika():
         if not config.auto_sync_enabled:
             startup_state.set("logika", "skipped", "Автосинхронізація Logika вимкнена")
             return
+        if not config.access_token:
+            startup_state.set("logika", "skipped", "Перепідключіть Logika в налаштуваннях School Manager")
+            return
         startup_state.set("logika", "running", "Синхронізуємо групи та розклад Logika…")
         result = await logika.sync_schedule(db=db)
         startup_state.set("logika", "done", f"Logika: оновлено {result['updated']}, додано {result['added']} груп")
@@ -148,7 +151,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Менеджер Телеграм Груп",
     description="Веб-додаток для керування навчальним процесом (Pyrogram)",
-    version="2.14.0",
+    version="2.15.0",
     lifespan=lifespan
 )
 
@@ -267,7 +270,7 @@ else:
     @app.get("/")
     def root():
         return {
-            "message": "Менеджер Телеграм Груп API v2.14 (Pyrogram)",
+            "message": "Менеджер Телеграм Груп API v2.15 (Pyrogram)",
             "docs": "/docs",
             "warning": "Фронтенд не знайдено (немає папки dist)"
         }

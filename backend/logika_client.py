@@ -1,6 +1,5 @@
 import json
-import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 import httpx
 from selenium import webdriver
@@ -8,8 +7,7 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 import time
 import threading
-
-logger = logging.getLogger("logika_client")
+from uuid import uuid4
 
 LOGIKA_BACKOFFICE_URL = "https://backoffice.logikaschool.com.ua/"
 LOGIKA_API_URL = "https://api.logikaschool.com.ua"
@@ -85,6 +83,14 @@ class LogikaAuthError(Exception):
     pass
 
 
+LOGIKA_RECONNECT_MESSAGE = "Сесія Logika завершилася. Перепідключіть Logika в налаштуваннях School Manager."
+
+
+class LogikaSessionExpired(LogikaAuthError):
+    def __init__(self):
+        super().__init__(LOGIKA_RECONNECT_MESSAGE)
+
+
 class LogikaClient:
     def __init__(
         self,
@@ -93,12 +99,14 @@ class LogikaClient:
         access_token: Optional[str] = None,
         refresh_token: Optional[str] = None,
         xsrf_token: Optional[str] = None,
+        token_expires_at: Optional[str] = None,
     ):
         self.login_user = login
         self.password = password
         self.access_token = access_token
         self.refresh_token = refresh_token
         self.xsrf_token = xsrf_token
+        self.token_expires_at = token_expires_at
         self._cancelled = threading.Event()
 
     def cancel(self):
@@ -166,6 +174,7 @@ class LogikaClient:
             self.access_token = token
             self.refresh_token = refresh_tok
             self.xsrf_token = xsrf
+            self.token_expires_at = exp_date
 
             return {
                 "access_token": token,
@@ -182,50 +191,105 @@ class LogikaClient:
 
     def _get_http_client(self) -> httpx.Client:
         headers = dict(DEFAULT_HEADERS)
+        headers["Request-Id"] = str(uuid4())
         if self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
         if self.xsrf_token:
             headers["X-XSRF-TOKEN"] = self.xsrf_token
         return httpx.Client(headers=headers, timeout=25.0)
 
-    def refresh_access_token(self) -> Dict[str, Any]:
-        """Оновлює токен через refresh_token або повторний вхід."""
-        if self.refresh_token:
-            try:
-                with self._get_http_client() as client:
-                    resp = client.post(
-                        f"{LOGIKA_API_URL}/auth/refresh_token",
-                        json={"refreshToken": self.refresh_token},
-                    )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    self.access_token = data.get("accessToken", self.access_token)
-                    self.refresh_token = data.get("refreshToken", self.refresh_token)
-                    return {
-                        "access_token": self.access_token,
-                        "refresh_token": self.refresh_token,
-                        "xsrf_token": self.xsrf_token,
-                    }
-            except Exception as e:
-                logger.warning(f"Помилка refresh_token: {e}")
+    def _refresh_csrf_token(self):
+        with self._get_http_client() as client:
+            response = client.get(f"{LOGIKA_API_URL}/csrf-token")
+        self._check_cancelled()
+        if response.status_code == 401:
+            raise LogikaSessionExpired()
+        response.raise_for_status()
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        token = data.get("token") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise RuntimeError("Logika повернула некоректний захисний токен сесії")
+        self.xsrf_token = token
 
-        # Якщо refresh не спрацював, робимо повноцінний вхід
-        return self.authenticate()
+    def _expires_soon(self):
+        try:
+            expiry = datetime.fromisoformat(self.token_expires_at.replace("Z", "+00:00"))
+        except (ValueError, TypeError, AttributeError):
+            return False
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        return expiry <= datetime.now(timezone.utc) + timedelta(seconds=30)
+
+    def refresh_access_token(self) -> Dict[str, Any]:
+        """Продовжує існуючу сесію без запуску входу з паролем."""
+        self._check_cancelled()
+        if not self.refresh_token:
+            raise LogikaSessionExpired()
+        with self._get_http_client() as client:
+            resp = client.post(f"{LOGIKA_API_URL}/auth/refresh_token",
+                               json={"refreshToken": self.refresh_token})
+        self._check_cancelled()
+        if resp.status_code == 401:
+            raise LogikaSessionExpired()
+        if resp.status_code in (400, 403):
+            try:
+                error = resp.json()
+            except ValueError:
+                error = None
+            if isinstance(error, dict) and error.get("messageCode") == "invalid_refresh_token":
+                raise LogikaSessionExpired()
+        resp.raise_for_status()
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        access_token = data.get("accessToken") if isinstance(data, dict) else None
+        if isinstance(data, dict) and data.get("isActive") is False:
+            raise LogikaSessionExpired()
+        refresh_token = data.get("refreshToken") if isinstance(data, dict) else None
+        if (not isinstance(access_token, str) or not access_token.strip()
+                or not isinstance(refresh_token, str) or not refresh_token.strip()
+                or data.get("isActive") is not True):
+            raise RuntimeError("Logika повернула некоректну відповідь під час оновлення сесії")
+        # Refresh rotation has already happened on the server. Keep it even if
+        # the separate CSRF request fails, so the next request can finish recovery.
+        self.access_token = access_token
+        self.refresh_token = refresh_token
+        self.token_expires_at = data.get("expirationDate") if isinstance(data.get("expirationDate"), str) else None
+        self.xsrf_token = None
+        self._refresh_csrf_token()
+        return {"access_token": self.access_token, "refresh_token": self.refresh_token,
+                "xsrf_token": self.xsrf_token, "token_expires_at": self.token_expires_at}
 
     def _authorized_request(self, method: str, url: str, **kwargs) -> httpx.Response:
         """Виконує HTTP-запит з автоматичним оновленням токену при 401."""
         self._check_cancelled()
         if not self.access_token:
-            self.authenticate()
+            raise LogikaSessionExpired()
+
+        refreshed = False
+        if self._expires_soon():
+            self.refresh_access_token()
+            refreshed = True
+        elif not self.xsrf_token:
+            self._refresh_csrf_token()
 
         with self._get_http_client() as client:
             resp = client.request(method, url, **kwargs)
+        self._check_cancelled()
+        if resp.status_code == 401:
+            if refreshed:
+                raise LogikaSessionExpired()
+            self.refresh_access_token()
+            with self._get_http_client() as retry_client:
+                resp = retry_client.request(method, url, **kwargs)
             self._check_cancelled()
             if resp.status_code == 401:
-                self.refresh_access_token()
-                with self._get_http_client() as retry_client:
-                    resp = retry_client.request(method, url, **kwargs)
-            return resp
+                raise LogikaSessionExpired()
+        return resp
 
     def get_schedule(
         self,

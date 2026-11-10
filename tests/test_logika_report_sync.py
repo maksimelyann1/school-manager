@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from logika_client import LogikaClient, parse_attendance
+from logika_client import LogikaAuthError, LogikaClient, LogikaSessionExpired, parse_attendance
 from models import Base, Group, LogikaSettings, ParentReportLesson, ParentReportRun, ParentReportSettings
 from routers import logika, parents_report as reports
 
@@ -358,6 +358,128 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         await reports.process_auto_reports()
         await reports.process_auto_reports()
         self.send.assert_awaited_once()
+        self.client.authenticate.assert_not_called()
+
+    async def test_scheduler_reauth_cooldown_survives_new_sessions_and_report_recovers_once(self):
+        started_at = self.now
+        self.client.get_attendance.side_effect = LogikaSessionExpired()
+        self.client.authenticate.side_effect = LogikaAuthError("Тимчасова помилка входу")
+
+        with patch("services.logika_session.time", side_effect=lambda: self.now.timestamp()):
+            for seconds in (0, 30, 60):
+                self.now = started_at + timedelta(seconds=seconds)
+                await reports.process_auto_reports()
+                self.client.authenticate.assert_called_once_with()
+
+            self.db.expire_all()
+            self.assertEqual(self.lesson.last_report_date, "25-08-2026")
+            self.assertEqual(self.db.query(ParentReportRun).count(), 0)
+            self.ai.post.assert_not_awaited()
+            self.send.assert_not_awaited()
+
+            def authenticate():
+                self.client.access_token = "renewed-access"
+                self.client.refresh_token = "renewed-refresh"
+                self.client.xsrf_token = "renewed-xsrf"
+                self.client.token_expires_at = "2026-09-02T22:30:00+03:00"
+                self.client.get_attendance.side_effect = attendance
+                return {name: getattr(self.client, name) for name in
+                        ("access_token", "refresh_token", "xsrf_token", "token_expires_at")}
+
+            self.client.authenticate.side_effect = authenticate
+            restarted_engine = create_engine(self.engine.url)
+            try:
+                with patch.object(reports, "SessionLocal", sessionmaker(bind=restarted_engine)):
+                    self.now = started_at + timedelta(minutes=90, seconds=-1)
+                    await reports.process_auto_reports()
+                    self.client.authenticate.assert_called_once_with()
+                    self.send.assert_not_awaited()
+
+                    self.now = started_at + timedelta(minutes=90)
+                    await reports.process_auto_reports()
+                    await reports.process_auto_reports()
+            finally:
+                restarted_engine.dispose()
+
+        self.assertEqual(self.client.authenticate.call_count, 2)
+        self.ai.post.assert_awaited_once()
+        self.send.assert_awaited_once()
+        self.db.expire_all()
+        self.assertEqual(self.config.access_token, "renewed-access")
+        self.assertEqual(self.db.query(ParentReportRun).one().status, "success")
+
+    async def test_scheduler_does_not_reauth_again_when_browser_revokes_new_session(self):
+        self.client.get_group_schedule.return_value = [platform_lesson(contentType="INDIVIDUAL", studentsAmount=1)]
+        self.client.get_attendance.side_effect = LogikaSessionExpired()
+
+        def authenticate():
+            self.client.access_token = "renewed-access"
+            self.client.refresh_token = "renewed-refresh"
+            self.client.get_attendance.side_effect = lambda schedule_id: attendance(schedule_id, ("ABSENT",))
+            return {"access_token": self.client.access_token, "refresh_token": self.client.refresh_token}
+
+        self.client.authenticate.side_effect = authenticate
+        with patch("services.logika_session.time", side_effect=lambda: self.now.timestamp()):
+            await reports.process_auto_reports()
+            self.client.authenticate.assert_called_once_with()
+            self.db.expire_all()
+            self.assertEqual(self.config.access_token, "renewed-access")
+
+            self.client.get_group_schedule.side_effect = LogikaSessionExpired()
+            for _ in range(2):
+                self.now += timedelta(seconds=30)
+                await reports.process_auto_reports()
+                self.client.authenticate.assert_called_once_with()
+
+        self.ai.post.assert_not_awaited()
+        self.send.assert_not_awaited()
+        self.assertEqual(self.db.query(ParentReportRun).count(), 0)
+
+    async def test_scheduler_does_not_reauth_before_report_is_due_or_while_group_is_paused(self):
+        self.config.access_token = None
+        self.db.commit()
+        self.today = date(2026, 9, 1)
+        self.now = datetime(2026, 9, 1, 15, 39, tzinfo=reports.KYIV_TZ)
+        await reports.process_auto_reports()
+
+        self.lesson.is_paused = 1
+        self.db.commit()
+        self.now += timedelta(minutes=10)
+        await reports.process_auto_reports()
+        self.client.authenticate.assert_not_called()
+        self.client.get_group_schedule.assert_not_called()
+        self.send.assert_not_awaited()
+
+    async def test_group_schedule_auth_rejection_stops_sync_without_false_success(self):
+        self.client.get_schedule.return_value = [platform_lesson(groupStatus="ACTIVE")]
+        self.client.get_group_schedule.side_effect = LogikaSessionExpired()
+        with self.assertRaises(HTTPException) as error:
+            await logika.sync_schedule(self.db)
+        self.assertEqual(error.exception.status_code, 401)
+        self.assertTrue(logika.get_settings(self.db)["reconnect_required"])
+        self.assertIsNone(self.config.last_sync_at)
+        self.assertEqual(self.lesson.lesson_code, "М2У4")
+        self.client.authenticate.assert_not_called()
+
+    async def test_manual_attendance_requires_reconnect_when_saved_session_is_rejected(self):
+        self.client.get_group_schedule.side_effect = LogikaSessionExpired()
+        with self.assertRaises(HTTPException) as error:
+            await logika.fetch_absents_for_lesson(self.lesson.id, self.db)
+        self.assertEqual(error.exception.status_code, 401)
+        self.assertTrue(logika.get_settings(self.db)["reconnect_required"])
+        self.assertEqual(self.lesson.absents, "Введено вручну")
+        self.client.authenticate.assert_not_called()
+
+    async def test_manual_attendance_saves_refreshed_session_and_exact_lesson_absences(self):
+        self.client.access_token = "renewed"
+        self.client.get_group_schedule.return_value = [platform_lesson(schedule_id=999)]
+        self.client.get_absent_students.return_value = ["Учень 2"]
+        result = await logika.fetch_absents_for_lesson(self.lesson.id, self.db)
+        self.assertEqual(result["absents_text"], "Учень 2")
+        self.assertEqual(self.lesson.absents, "Учень 2")
+        self.assertEqual(self.config.access_token, "renewed")
+        self.client.get_absent_students.assert_called_once_with(999, group_id=77, lesson_date=date(2026, 9, 1))
+        self.client.authenticate.assert_not_called()
 
     async def test_pair_with_one_present_requires_manual_decision(self):
         self.config.auto_fetch_absents = 1
@@ -493,6 +615,7 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_group_schedule.side_effect = None
         await reports.process_auto_reports()
         self.send.assert_awaited_once()
+        self.client.authenticate.assert_not_called()
 
     async def test_incomplete_journal_creates_one_review_and_pause_keeps_it(self):
         self.client.get_group_schedule.return_value = [platform_lesson(studentsAmount=2)]
@@ -890,20 +1013,18 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
 
-    async def test_authentication_and_group_requests_run_off_event_loop(self):
+    async def test_schedule_and_group_requests_run_off_event_loop_without_password_login(self):
         main_thread = threading.get_ident()
         def network(result):
             def call(*args, **kwargs):
                 self.assertNotEqual(threading.get_ident(), main_thread)
                 return result
             return call
-        self.client.access_token = None
-        self.client.authenticate.side_effect = network({"access_token": "new"})
         self.client.get_schedule.side_effect = network([platform_lesson()])
         self.client.get_group_schedule.side_effect = network([platform_lesson()])
         self.client.get_absent_students.side_effect = network([])
         await logika.sync_schedule(self.db)
-        self.client.authenticate.assert_called_once()
+        self.client.authenticate.assert_not_called()
 
 
     async def test_resend_checks_original_date_and_clears_stale_absents_without_changing_current_lesson(self):

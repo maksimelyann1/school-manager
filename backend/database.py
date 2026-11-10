@@ -52,6 +52,11 @@ def ensure_schema_migrations():
     table_names = set(inspector.get_table_names())
 
     with engine.begin() as connection:
+        if "logika_settings" in table_names:
+            columns = {column["name"] for column in inspector.get_columns("logika_settings")}
+            if "last_background_login_at" not in columns:
+                connection.execute(text("ALTER TABLE logika_settings ADD COLUMN last_background_login_at INTEGER"))
+
         if "parent_report_runs" in table_names:
             run_columns = {column["name"] for column in inspector.get_columns("parent_report_runs")}
             for name, sql_type in (

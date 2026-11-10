@@ -115,6 +115,17 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             sync.assert_not_awaited()
             self.assertEqual(startup_state.snapshot()["steps"]["logika"]["state"], "skipped")
 
+    async def test_logika_startup_requires_a_saved_session(self):
+        with self.sessions() as db:
+            db.add(LogikaSettings(login="fake", password="fake", auto_sync_enabled=1))
+            db.commit()
+        with patch.object(main.logika, "sync_schedule", AsyncMock()) as sync:
+            await main._startup_logika()
+        sync.assert_not_awaited()
+        step = startup_state.snapshot()["steps"]["logika"]
+        self.assertEqual(step["state"], "skipped")
+        self.assertIn("Перепідключіть Logika", step["message"])
+
     async def test_telegram_restores_scheduling_before_optional_group_sync(self):
         client = SimpleNamespace(has_session=lambda: True, connect_with_session=AsyncMock(return_value=True))
         order = []

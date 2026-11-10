@@ -280,6 +280,7 @@ class LogikaSettings(Base):
     refresh_token = Column(Text, nullable=True)
     xsrf_token = Column(Text, nullable=True)
     token_expires_at = Column(String, nullable=True)
+    last_background_login_at = Column(Integer, nullable=True)
     teacher_name = Column(String, nullable=True)
     teacher_id = Column(Integer, nullable=True)
     auto_sync_enabled = Column(Integer, default=1, nullable=False)

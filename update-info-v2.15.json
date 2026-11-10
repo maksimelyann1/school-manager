@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.15",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.15/SchoolManager_Setup.exe",
+  "changelog": "• Виправлено цикл повторних входів School Manager, який часто завершував сеанс Logika у Chrome. Програма спочатку продовжує чинну сесію без пароля.\n• Якщо Logika відхилила сесію, парольний вхід у фоні можливий лише для автозвіту, час якого настав, не частіше ніж раз на 90 хвилин. Ліміт зберігається після перезапуску.\n• Автозвіт чекає відновлення доступу та проходить штатні перевірки відвідуваності й дублів. У налаштуваннях доступне ручне перепідключення Logika.",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.15/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.15/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}

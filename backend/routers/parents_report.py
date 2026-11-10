@@ -298,6 +298,14 @@ class ReportNeedsReview(HTTPException):
         self.absents = lesson.absents or ""
 
 
+class ReportLogikaReconnectRequired(HTTPException):
+    def __init__(self, *, waiting=False):
+        from logika_client import LOGIKA_RECONNECT_MESSAGE
+        detail = ("Звіт очікує автоматичного відновлення доступу до Logika."
+                  if waiting else LOGIKA_RECONNECT_MESSAGE)
+        super().__init__(status_code=401, detail=detail)
+
+
 class ResendReportRequest(BaseModel):
     request_id: UUID
     absents: str = ""
@@ -1617,8 +1625,9 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
     if not (lesson.logika_group_id or lesson.logika_schedule_id or lesson.source_sheet == "Logika Backoffice"):
         return
 
-    from logika_client import LogikaClient, absent_student_names, parse_attendance, group_lesson_attendance
+    from logika_client import LogikaClient, LogikaSessionExpired, absent_student_names, parse_attendance, group_lesson_attendance
     from routers.logika import _extract_lesson_code
+    from services.logika_session import LogikaSession
 
     review_lesson = lesson
     review_schedule = schedule
@@ -1635,26 +1644,53 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
         fail("Для уроку немає ID групи Logika. Синхронізуйте розклад у налаштуваннях", review=True)
     if not lesson.course:
         fail("Виберіть курс із бази звітів для цієї групи", review=True)
+    session = LogikaSession(config)
+    client = LogikaClient(access_token=config.access_token, refresh_token=config.refresh_token,
+                          xsrf_token=config.xsrf_token, token_expires_at=config.token_expires_at)
 
-    client = LogikaClient(login=config.login, password=config.password,
-                          access_token=config.access_token, refresh_token=config.refresh_token,
-                          xsrf_token=config.xsrf_token)
+    def invalidate_session():
+        if session.save(db, client, rejected=True):
+            log_event("WARNING", "Logika", "Logika відхилила збережену сесію програми")
 
-    def save_tokens():
-        changed = False
-        for name in ("access_token", "refresh_token", "xsrf_token"):
-            if getattr(config, name) != getattr(client, name):
-                setattr(config, name, getattr(client, name))
-                changed = True
-        if changed:
-            db.commit()
+    async def read_logika(method, *args):
+        try:
+            if not session.tokens["access_token"]:
+                raise LogikaSessionExpired()
+            return await asyncio.to_thread(method, *args)
+        except LogikaSessionExpired:
+            invalidate_session()
+            if not is_auto or not session.reserve_background_login(db):
+                raise ReportLogikaReconnectRequired(waiting=is_auto) from None
+
+        client.login_user, client.password = session.login, session.password
+        try:
+            await asyncio.to_thread(client.authenticate)
+        except asyncio.CancelledError:
+            client.cancel()
+            raise
+        except Exception:
+            log_event("WARNING", "Logika", "Фоновий вхід не вдався; наступна спроба не раніше ніж за 90 хвилин")
+            raise ReportLogikaReconnectRequired(waiting=True) from None
+        finally:
+            client.login_user = client.password = None
+
+        if not session.save(db, client, recovered=True):
+            raise ReportLogikaReconnectRequired(waiting=True)
+        log_event("INFO", "Logika", "Відновлено доступ до Logika для перевірки автозвіту")
+        try:
+            return await asyncio.to_thread(method, *args)
+        except LogikaSessionExpired:
+            invalidate_session()
+            raise ReportLogikaReconnectRequired(waiting=True) from None
 
     try:
-        items = await asyncio.to_thread(client.get_group_schedule, lesson.logika_group_id)
+        items = await read_logika(client.get_group_schedule, lesson.logika_group_id)
+    except ReportLogikaReconnectRequired:
+        raise
     except Exception as error:
-        save_tokens()
+        session.save(db, client)
         fail(f"Не вдалося перевірити завершений урок у Logika: {error}", 502)
-    save_tokens()
+    session.save(db, client)
 
     candidates = []
     for item in items:
@@ -1702,19 +1738,21 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
     if is_auto or fetch_absents or check_attendance:
         try:
             records = parse_attendance(
-                await asyncio.to_thread(client.get_attendance, target["id"]), target["id"],
+                await read_logika(client.get_attendance, target["id"]), target["id"],
             )
             journal_count = len(records)
             records, excluded_count = group_lesson_attendance(records,
-                await asyncio.to_thread(client.get_group_students, lesson.logika_group_id),
+                await read_logika(client.get_group_students, lesson.logika_group_id),
                 lesson.logika_group_id, schedule['lesson_date'])
+        except ReportLogikaReconnectRequired:
+            raise
         except ValueError as error:
-            save_tokens()
+            session.save(db, client)
             fail(f"Не вдалося перевірити відвідування в Logika: {error}", review=True)
         except Exception as error:
-            save_tokens()
+            session.save(db, client)
             fail(f"Не вдалося перевірити відвідування в Logika: {error}", 502)
-        save_tokens()
+        session.save(db, client)
         log_event("INFO", "Logika", f"Заняття #{target['id']} за {schedule['lesson_date']:%d.%m.%Y}: "
                   f"записів у журналі {journal_count}, учнів для звіту {len(records)}, "
                   f"виключено відрахованих, переведених та інших неактивних учнів {excluded_count}; "
@@ -1743,9 +1781,6 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
     lesson.logika_schedule_id = target["id"]
     if absents is not None:
         lesson.absents = ", ".join(absents)
-    config.access_token = client.access_token
-    config.refresh_token = client.refresh_token
-    config.xsrf_token = client.xsrf_token
     db.commit()
     if absents is not None:
         log_event("INFO", "Logika", f"Для звіту '{lesson.group_name}' за {schedule['lesson_date']:%d.%m.%Y} перевірено заняття #{target['id']}: учнів {len(records)}, відсутніх {len(absents)}")
@@ -2643,7 +2678,7 @@ async def process_auto_reports():
                 )
             except HTTPException as error:
                 db.rollback()
-                if not isinstance(error, ReportNeedsReview):
+                if not isinstance(error, (ReportNeedsReview, ReportLogikaReconnectRequired)):
                     log_event("WARNING", "ParentsReport", f"Автозвіт для '{lesson.group_name}' не відправлено: {error.detail}")
             except Exception as error:
                 db.rollback()

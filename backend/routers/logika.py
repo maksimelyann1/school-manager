@@ -16,7 +16,8 @@ from models import (
     ParentReportGroupMap,
     ParentReportLesson,
 )
-from logika_client import LogikaAuthError, LogikaClient
+from logika_client import LOGIKA_RECONNECT_MESSAGE, LogikaAuthError, LogikaClient, LogikaSessionExpired
+from services.logika_session import LogikaSession
 
 router = APIRouter(prefix="/logika", tags=["Logika Backoffice"])
 _sync_lock = asyncio.Lock()
@@ -63,32 +64,23 @@ def get_or_create_logika_settings(db: Session) -> LogikaSettings:
     return settings
 
 
-def get_authenticated_client(settings: LogikaSettings, db: Session, *, authenticate=True) -> LogikaClient:
+def get_authenticated_client(settings: LogikaSettings) -> LogikaClient:
     if not settings.login or not settings.password:
         raise HTTPException(status_code=400, detail="Акаунт Logika не налаштований")
-
-    client = LogikaClient(
-        login=settings.login,
-        password=settings.password,
+    if not settings.access_token:
+        raise HTTPException(status_code=401, detail=LOGIKA_RECONNECT_MESSAGE)
+    return LogikaClient(
         access_token=settings.access_token,
         refresh_token=settings.refresh_token,
         xsrf_token=settings.xsrf_token,
+        token_expires_at=settings.token_expires_at,
     )
 
-    # Якщо токенів немає або вони застаріли, перевіряємо / оновлюємо
-    if authenticate and not settings.access_token:
-        try:
-            tokens = client.authenticate()
-            settings.access_token = tokens.get("access_token")
-            settings.refresh_token = tokens.get("refresh_token")
-            settings.xsrf_token = tokens.get("xsrf_token")
-            settings.token_expires_at = tokens.get("token_expires_at")
-            settings.updated_at = datetime.now().isoformat()
-            db.commit()
-        except LogikaAuthError as e:
-            raise HTTPException(status_code=401, detail=str(e))
 
-    return client
+def _reject_session(db, session, client):
+    if session.save(db, client, rejected=True):
+        log_event("WARNING", "Logika", LOGIKA_RECONNECT_MESSAGE)
+    return HTTPException(status_code=401, detail=LOGIKA_RECONNECT_MESSAGE)
 
 
 @router.get("/settings")
@@ -105,11 +97,17 @@ def get_settings(db: Session = Depends(get_db)):
         "last_sync_count": settings.last_sync_count,
         "last_error": settings.last_error,
         "has_active_token": bool(settings.access_token),
+        "reconnect_required": bool(settings.login and settings.password and not settings.access_token),
     }
 
 
 @router.post("/login")
-def login_logika(payload: LoginRequest, db: Session = Depends(get_db)):
+async def login_logika(payload: LoginRequest, db: Session = Depends(get_db)):
+    async with _sync_lock:
+        return await asyncio.to_thread(_login_logika, payload, db)
+
+
+def _login_logika(payload: LoginRequest, db: Session):
     login_str = payload.login.strip()
     password_str = payload.password.strip()
     if not login_str or not password_str:
@@ -119,7 +117,7 @@ def login_logika(payload: LoginRequest, db: Session = Depends(get_db)):
     client = LogikaClient(login=login_str, password=password_str)
 
     try:
-        tokens = client.authenticate()
+        client.authenticate()
     except LogikaAuthError as err:
         settings.last_error = str(err)
         db.commit()
@@ -139,15 +137,17 @@ def login_logika(payload: LoginRequest, db: Session = Depends(get_db)):
             t_info = sched[0].get("teacher") or {}
             teacher_name = t_info.get("value")
             teacher_id = t_info.get("key")
+    except LogikaSessionExpired as error:
+        raise HTTPException(status_code=401, detail=str(error)) from None
     except Exception as e:
         log_event("WARNING", "Logika", f"Не вдалося отримати ім'я викладача: {e}")
 
     settings.login = login_str
     settings.password = password_str
-    settings.access_token = tokens.get("access_token")
-    settings.refresh_token = tokens.get("refresh_token")
-    settings.xsrf_token = tokens.get("xsrf_token")
-    settings.token_expires_at = tokens.get("token_expires_at")
+    settings.access_token = client.access_token
+    settings.refresh_token = client.refresh_token
+    settings.xsrf_token = client.xsrf_token
+    settings.token_expires_at = client.token_expires_at
     if teacher_name:
         settings.teacher_name = teacher_name
     if teacher_id:
@@ -179,7 +179,12 @@ def update_settings(payload: UpdateSettingsRequest, db: Session = Depends(get_db
 
 
 @router.post("/disconnect")
-def disconnect_logika(db: Session = Depends(get_db)):
+async def disconnect_logika(db: Session = Depends(get_db)):
+    async with _sync_lock:
+        return await asyncio.to_thread(_disconnect_logika, db)
+
+
+def _disconnect_logika(db: Session):
     settings = get_or_create_logika_settings(db)
     settings.login = None
     settings.password = None
@@ -206,17 +211,11 @@ async def _sync_schedule(db: Session):
     from routers.parents_report import KYIV_TZ, _parse_iso_datetime
 
     settings = get_or_create_logika_settings(db)
-    client = get_authenticated_client(settings, db, authenticate=False)
+    client = get_authenticated_client(settings)
+    session = LogikaSession(settings)
 
     try:
         # Only network work uses a worker thread; the database session stays here.
-        if not client.access_token:
-            tokens = await asyncio.to_thread(client.authenticate)
-            settings.access_token = tokens.get("access_token")
-            settings.refresh_token = tokens.get("refresh_token")
-            settings.xsrf_token = tokens.get("xsrf_token")
-            settings.token_expires_at = tokens.get("token_expires_at")
-            db.commit()
         raw_lessons = await asyncio.to_thread(
             client.get_schedule,
             page=0,
@@ -228,6 +227,7 @@ async def _sync_schedule(db: Session):
             content_types="GROUP,INDIVIDUAL",
             all_pages=True,
         )
+        session.save(db, client)
 
         # Перевіряємо фільтри також у відповіді API.
         groups_map = {}
@@ -258,6 +258,8 @@ async def _sync_schedule(db: Session):
             all_group_lessons = []
             try:
                 all_group_lessons = await asyncio.to_thread(client.get_group_schedule, g_key)
+            except LogikaSessionExpired:
+                raise
             except Exception as err:
                 log_event("WARNING", "Logika", f"Не вдалося отримати повний розклад групи {g_name}: {err}")
 
@@ -375,9 +377,7 @@ async def _sync_schedule(db: Session):
         settings.last_sync_at = datetime.now().isoformat()
         settings.last_sync_count = total_active
         settings.last_error = None
-        settings.access_token = client.access_token
-        settings.refresh_token = client.refresh_token
-        settings.xsrf_token = client.xsrf_token
+        session.save(db, client)
         db.commit()
 
         log_event("INFO", "Logika", f"Синхронізація розкладу: {total_active} груп (додано {synced_count}, оновлено {updated_count}); отримано {len(raw_lessons)} занять; пропущено {skipped}; статуси ACTIVE,RECRUITING; типи GROUP,INDIVIDUAL")
@@ -392,8 +392,12 @@ async def _sync_schedule(db: Session):
         client.cancel()
         db.rollback()
         raise
+    except LogikaSessionExpired:
+        db.rollback()
+        raise _reject_session(db, session, client) from None
     except Exception as e:
         db.rollback()
+        session.save(db, client)
         err_msg = str(e)
         log_event("ERROR", "Logika", f"Помилка синхронізації розкладу: {err_msg}")
         try:
@@ -404,7 +408,12 @@ async def _sync_schedule(db: Session):
         raise HTTPException(status_code=500, detail=f"Помилка синхронізації розкладу: {err_msg}")
 
 @router.post("/fetch-absents/{lesson_id}")
-def fetch_absents_for_lesson(lesson_id: int, db: Session = Depends(get_db)):
+async def fetch_absents_for_lesson(lesson_id: int, db: Session = Depends(get_db)):
+    async with _sync_lock:
+        return await _fetch_absents_for_lesson(lesson_id, db)
+
+
+async def _fetch_absents_for_lesson(lesson_id: int, db: Session):
     lesson = db.query(ParentReportLesson).filter(ParentReportLesson.id == lesson_id).first()
     if not lesson:
         raise HTTPException(status_code=404, detail="Урок не знайдено")
@@ -412,18 +421,21 @@ def fetch_absents_for_lesson(lesson_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Урок не прив'язаний до розкладу Logika")
 
     settings = get_or_create_logika_settings(db)
-    client = get_authenticated_client(settings, db)
+    client = get_authenticated_client(settings)
+    session = LogikaSession(settings)
 
     try:
         from routers.parents_report import _parse_iso_datetime
-        targets = [item for item in client.get_group_schedule(lesson.logika_group_id)
+        group_schedule = await asyncio.to_thread(client.get_group_schedule, lesson.logika_group_id)
+        targets = [item for item in group_schedule
                    if str(item.get('id')) == str(lesson.logika_schedule_id)
                    and str((item.get('group') or {}).get('key')) == str(lesson.logika_group_id)]
         start = _parse_iso_datetime(targets[0].get('start')) if len(targets) == 1 else None
         if not start:
             raise ValueError('Не вдалося визначити дату заняття для перевірки складу групи')
-        absents = client.get_absent_students(lesson.logika_schedule_id,
+        absents = await asyncio.to_thread(client.get_absent_students, lesson.logika_schedule_id,
             group_id=lesson.logika_group_id, lesson_date=start.date())
+        session.save(db, client)
         absents_str = ", ".join(absents)
         lesson.absents = absents_str
         db.commit()
@@ -432,6 +444,15 @@ def fetch_absents_for_lesson(lesson_id: int, db: Session = Depends(get_db)):
             "absents": absents,
             "absents_text": absents_str,
         }
+    except asyncio.CancelledError:
+        client.cancel()
+        db.rollback()
+        raise
+    except LogikaSessionExpired:
+        db.rollback()
+        raise _reject_session(db, session, client) from None
     except Exception as e:
+        db.rollback()
+        session.save(db, client)
         log_event("ERROR", "Logika", f"Помилка отримання відсутніх для уроку {lesson_id}: {e}")
         raise HTTPException(status_code=500, detail=f"Помилка журналу Logika: {e}")
