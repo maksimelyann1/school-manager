@@ -1,0 +1,47 @@
+import { useEffect, useState } from 'react'
+import { api } from '../api/client'
+import { ReminderChoices } from './PlannerReminderControls'
+
+export default function PlannerReminderSettings({ onChanged, calendars }) {
+    const [settings, setSettings] = useState(null)
+    const [busy, setBusy] = useState(false)
+    const [error, setError] = useState('')
+    const [saved, setSaved] = useState(false)
+    useEffect(() => {
+        const controller = new AbortController()
+        api.get('/planner/reminder-settings', { signal: controller.signal })
+            .then(setSettings)
+            .catch(err => { if (err.name !== 'AbortError') setError('Не вдалося завантажити налаштування нагадувань.') })
+        return () => controller.abort()
+    }, [])
+    const change = value => { setSettings(value); setSaved(false) }
+    const calendarValue = id => settings.calendars?.find(calendar => calendar.calendar_id === id)?.preferences
+    const changeCalendar = (id, preferences) => change({ ...settings, calendars: [
+        ...(settings.calendars || []).filter(calendar => calendar.calendar_id !== id), { calendar_id: id, preferences },
+    ] })
+    const save = async () => {
+        setBusy(true); setError(''); setSaved(false)
+        try { setSettings(await api.put('/planner/reminder-settings', settings)); setSaved(true); onChanged() }
+        catch (err) { setError(typeof err.data?.detail === 'string' ? err.data.detail : 'Не вдалося зберегти налаштування.') }
+        finally { setBusy(false) }
+    }
+    return <details className="planner-google planner-reminder-settings"><summary>Нагадування · налаштування календарів</summary>
+        {error && <p className="planner-error" role="alert">{error}</p>}
+        {!settings && !error && <p>Завантаження…</p>}
+        {settings && <>
+            <p>Типові нагадування для нових і вже наявних подій, зокрема з прихованих Google Календарів. Власні налаштування події мають перевагу.</p>
+            <ReminderChoices value={settings.defaults} disabled={busy} onChange={defaults => change({ ...settings, defaults })} />
+            <label className="planner-all-day-reminder">Для подій на весь день<input aria-label="Час нагадування про події на весь день" type="time" value={settings.defaults.all_day_time || '09:00'} disabled={busy} onChange={event => change({ ...settings, defaults: { ...settings.defaults, all_day_time: event.target.value } })} /></label>
+            <p>Сповіщення на комп’ютері працюють, поки School Manager запущений. Telegram надсилає в «Збережене» підключеного акаунта.</p>
+            {!!calendars.length && <div className="planner-reminder-calendars">{calendars.map(calendar => {
+                const preferences = calendarValue(calendar.id)
+                return <div className="planner-reminder-calendar" key={calendar.id}>
+                    <div><strong>{calendar.name}</strong><small>{calendar.account_email}{!calendar.visible ? ' · прихований у задачнику' : ''}</small></div>
+                    <label className="planner-check"><input type="checkbox" checked={!preferences} disabled={busy} onChange={event => changeCalendar(calendar.id, event.target.checked ? null : { ...settings.defaults })} />Як у типових налаштуваннях</label>
+                    {preferences && <><ReminderChoices value={preferences} disabled={busy} onChange={value => changeCalendar(calendar.id, value)} /><label className="planner-all-day-reminder">Для подій на весь день<input aria-label={`Час нагадування на весь день — ${calendar.name}`} type="time" value={preferences.all_day_time || settings.defaults.all_day_time || '09:00'} disabled={busy} onChange={event => changeCalendar(calendar.id, { ...preferences, all_day_time: event.target.value })} /></label></>}
+                </div>
+            })}</div>}
+            <div className="planner-actions"><button type="button" className="btn btn-primary" disabled={busy} onClick={save}>{busy ? 'Збереження…' : 'Зберегти налаштування'}</button>{saved && <span role="status">Збережено</span>}</div>
+        </>}
+    </details>
+}

@@ -14,10 +14,14 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from models import Group
-from task_models import PlannerItem, PlannerAttachment, PlannerReminder, PlannerCalendar, PlannerConnection, PlannerExternalLink
+from task_models import (PlannerItem, PlannerAttachment, PlannerReminder, PlannerCalendar, PlannerConnection,
+                         PlannerExternalLink, PlannerReminderOverride, PlannerSyncJob)
 from file_storage import FILE_READ_CHUNK_SIZE, planner_file_path, remove_file_quiet, safe_filename, unique_stored_name
 from services.planner.items import cancel_reminders, local_datetime, queue_sync, schedule_fields, serialize, serialize_many, update_reminders, utc_now, zone
 from services.planner.recurrence import validate_recurrence, normalize_recurrence, expand_calendar
+from services.planner.recurrence import occurrence_key
+from services.planner.reminder_policy import reconcile_item_reminders
+from routers.planner_reminders import ReminderPreferences
 
 from services.planner.routes import PlannerRoute
 router = APIRouter(prefix="/tasks", tags=["Задачник"], route_class=PlannerRoute)
@@ -43,6 +47,7 @@ class TaskValues(BaseModel):
     recurrence: list[str] = Field(default_factory=list, max_length=20)
     attendees: list[dict] = Field(default_factory=list, max_length=100)
     meet_requested: bool = False
+    reminder_preferences: ReminderPreferences | None = None
 
 
 class CreateTask(TaskValues):
@@ -70,6 +75,7 @@ class EditTask(BaseModel):
     recurrence: list[str] | None = Field(default=None, max_length=20)
     attendees: list[dict] | None = Field(default=None, max_length=100)
     meet_requested: bool | None = None
+    reminder_preferences: ReminderPreferences | None = None
 
 
 class Revision(BaseModel):
@@ -121,7 +127,9 @@ def validated_values(db, data, item_id=None):
         raise HTTPException(422, 'Подію Google можна видалити через кошик, але не від’єднати від календаря')
     calendar_id = data.get('google_calendar_id') or (link.calendar_id if link else None)
     if values['google_enabled']:
-        connection = db.query(PlannerConnection).filter(PlannerConnection.state.in_(['connected', 'error'])).first()
+        calendar = db.get(PlannerCalendar, calendar_id) if calendar_id else None
+        connection = (db.get(PlannerConnection, calendar.connection_id) if calendar else
+                      db.query(PlannerConnection).filter(PlannerConnection.state.in_(['connected', 'error'])).first())
         if calendar_id is None and connection:
             managed = db.query(PlannerCalendar).filter_by(connection_id=connection.id, managed=1).first()
             calendar_id = managed.id if managed else None
@@ -130,7 +138,7 @@ def validated_values(db, data, item_id=None):
             calendar_id == (link.calendar_id if link else existing.google_calendar_id))
         if not calendar:
             raise HTTPException(422, 'Підключіть Google та виберіть календар для синхронізації')
-        if not same_target and (not connection or calendar.connection_id != connection.id or not calendar.visible):
+        if not same_target and (not connection or connection.state not in {'connected', 'error'} or not calendar.visible):
             raise HTTPException(422, 'Вибраний Google Календар недоступний. Оновіть список календарів')
         if calendar and not (calendar.managed or calendar.writable):
             raise HTTPException(403, 'У вас немає права редагування цього Google Календаря')
@@ -225,12 +233,15 @@ def create_task(payload: CreateTask, db: Session = Depends(get_db)):
     if existing:
         return serialize(existing, db)
     values = validated_values(db, payload.model_dump())
+    if payload.reminder_preferences is not None:
+        values['reminder_preferences'] = json.dumps(payload.reminder_preferences.model_dump())
     now = utc_now()
     item = PlannerItem(id=item_id, **values, created_at=now, updated_at=now,
                        completed_at=now if values["status"] == "done" else None)
     db.add(item)
     try:
         db.flush()
+        reconcile_item_reminders(db, item)
         queue_sync(db, item)
         db.commit()
     except IntegrityError:
@@ -331,6 +342,8 @@ def edit_task(item_id: str, payload: EditTask, db: Session = Depends(get_db)):
     if not data.get("date"):
         data.update(time=None, end_date=None, end_time=None)
     values = validated_values(db, data, item_id)
+    if 'reminder_preferences' in payload.model_fields_set:
+        values['reminder_preferences'] = json.dumps(payload.reminder_preferences.model_dump()) if payload.reminder_preferences else None
     now = utc_now()
     values.update(updated_at=now, revision=payload.revision + 1,
                   completed_at=(item.completed_at or now) if values["status"] == "done" else None)
@@ -372,6 +385,8 @@ def set_deleted(db, item_id, revision, deleted):
     db.refresh(item)
     if deleted:
         cancel_reminders(db, item)
+    else:
+        reconcile_item_reminders(db, item)
     queue_sync(db, item)
     db.commit()
     return serialize(item, db)
@@ -393,6 +408,55 @@ class ReminderRequest(BaseModel):
     date: str
     time: str
     fold: Literal[0, 1] | None = None
+
+
+class ReminderPreferencesRequest(BaseModel):
+    revision: int = Field(ge=1)
+    reminder_preferences: ReminderPreferences | None = None
+    occurrence_key: str | None = Field(default=None, max_length=80)
+
+
+@router.put('/{item_id}/reminder-preferences')
+def set_reminder_preferences(item_id: str, payload: ReminderPreferencesRequest, db: Session = Depends(get_db)):
+    item = get_item(db, item_id)
+    if item.deleted_at or item.revision != payload.revision:
+        raise HTTPException(409, 'Оновіть подію перед зміною нагадувань')
+    key = payload.occurrence_key
+    if key:
+        if not json.loads(item.recurrence or '[]'):
+            raise HTTPException(422, 'Окреме повторення доступне тільки для серії')
+        try:
+            key = occurrence_key(key)
+            if not item.start_at:
+                date.fromisoformat(key)
+            elif 'T' not in key:
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise HTTPException(422, 'Перевірте дату повторення')
+    changed = db.execute(update(PlannerItem).where(PlannerItem.id == item_id,
+        PlannerItem.revision == payload.revision).values(revision=payload.revision + 1))
+    if changed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, 'Подія вже змінилася. Оновіть її')
+    if key:
+        row = db.query(PlannerReminderOverride).filter_by(item_id=item_id, occurrence_key=key).first()
+        if payload.reminder_preferences is None:
+            if row:
+                db.delete(row)
+        elif row:
+            row.preferences = json.dumps(payload.reminder_preferences.model_dump())
+        else:
+            db.add(PlannerReminderOverride(item_id=item_id, occurrence_key=key,
+                preferences=json.dumps(payload.reminder_preferences.model_dump())))
+    else:
+        item.reminder_preferences = json.dumps(payload.reminder_preferences.model_dump()) if payload.reminder_preferences else None
+    pending_job = db.query(PlannerSyncJob).filter_by(item_id=item_id).first()
+    if pending_job:
+        pending_job.revision = item.revision
+    db.flush()
+    reconcile_item_reminders(db, item)
+    db.commit()
+    return serialize(item, db)
 
 
 @router.post("/{item_id}/reminders")

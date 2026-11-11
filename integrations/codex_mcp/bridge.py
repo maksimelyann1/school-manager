@@ -232,6 +232,9 @@ class SchoolManager:
                    "end_date": end.date().isoformat() if end else end_day,
                    "end_time": end.strftime("%H:%M") if end else None, "group_id": group_id,
                    "google_enabled": False}
+        if kind == "event":
+            # MCP already creates the one reminder requested by the caller below.
+            payload["reminder_preferences"] = {"system": False, "telegram": False, "minutes_before": 0}
         if options:
             allowed = {"category", "parent_id", "group_id", "google_enabled", "google_calendar_id",
                        "location", "recurrence", "attendees", "meet_requested"}

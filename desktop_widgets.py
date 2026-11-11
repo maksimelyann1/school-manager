@@ -11,6 +11,30 @@ from uuid import uuid4
 from desktop_widget_layout import KINDS, SIZES, remember_position, resolve_position, validate_change
 
 
+def _set_widget_window_style(form):
+    """Hide only this widget from the Windows taskbar and Alt+Tab."""
+    user = ctypes.WinDLL('user32', use_last_error=True)
+    suffix = 'LongPtrW' if ctypes.sizeof(ctypes.c_void_p) == 8 else 'LongW'
+    get_style = getattr(user, 'GetWindow' + suffix)
+    set_style = getattr(user, 'SetWindow' + suffix)
+    get_style.argtypes, get_style.restype = [wintypes.HWND, ctypes.c_int], ctypes.c_ssize_t
+    set_style.argtypes, set_style.restype = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t], ctypes.c_ssize_t
+    handle = int(form.Handle.ToInt64())
+    ctypes.set_last_error(0)
+    style = get_style(handle, -20)
+    if not style and ctypes.get_last_error():
+        raise ctypes.WinError(ctypes.get_last_error())
+    desired = (style | 0x80) & ~0x40000  # WS_EX_TOOLWINDOW, without WS_EX_APPWINDOW.
+    if desired != style:
+        ctypes.set_last_error(0)
+        if not set_style(handle, -20, desired) and ctypes.get_last_error():
+            raise ctypes.WinError(ctypes.get_last_error())
+        user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        # Refresh cached frame styles without moving, raising or activating the widget.
+        if not user.SetWindowPos(handle, None, 0, 0, 0, 0, 0x37):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
 def widget_action(manager, method, *args, **kwargs):
     try:
         return getattr(manager, method)(*args, **kwargs)
@@ -94,6 +118,7 @@ class WidgetManager:
         self.open_target, self.log, self.base_url = open_target, log, base_url
         self.create_window = create_window or webview.create_window
         self.windows, self.timers, self.applied, self.widgets = {}, {}, {}, []
+        self._native_forms = {}
         self.lock = threading.RLock()
         self.stopping, self.started = False, False
         self.display_timer = None
@@ -204,6 +229,30 @@ class WidgetManager:
         form = self._form(window)
         form.Invoke(Action(lambda: action(form)))
 
+    def _prepare_native(self, widget_id, window):
+        def prepare(form):
+            current = self._native_forms.get(widget_id)
+            if not current or current[0] is not window:
+                if current:
+                    current[1].HandleCreated -= current[2]
+                def refresh_style(sender):
+                    try:
+                        if not sender.IsDisposed and sender.IsHandleCreated:
+                            _set_widget_window_style(sender)
+                    except Exception as error:
+                        self.log(f'Віджети: стиль вікна, {type(error).__name__}')
+                def handle_created(sender, _args):
+                    refresh_style(sender)
+                    # Form.CreateHandle can overwrite ExStyle after HandleCreated is raised.
+                    from System import Action
+                    sender.BeginInvoke(Action(lambda: refresh_style(sender)))
+                form.HandleCreated += handle_created
+                self._native_forms[widget_id] = (window, form, handle_created)
+            # WinForms can recreate the HWND here; subscribe before changing the property.
+            form.ShowInTaskbar = False
+            _set_widget_window_style(form)
+        self._native(window, prepare)
+
     def _bounds(self, window):
         if sys.platform == 'win32':
             user = ctypes.WinDLL('user32')
@@ -226,9 +275,9 @@ class WidgetManager:
                 user = ctypes.WinDLL('user32')
                 user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
                 user.SetWindowPos(int(form.Handle.ToInt64()), None, bounds['x'], bounds['y'], bounds['width'], bounds['height'], 0x14)
-                form.ShowInTaskbar = False
                 form.TopMost = widget['on_top']
                 form.Opacity = widget['opacity'] / 100
+                _set_widget_window_style(form)
                 gdi = ctypes.WinDLL('gdi32')
                 gdi.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
                 gdi.CreateRoundRectRgn.restype = wintypes.HANDLE
@@ -250,6 +299,7 @@ class WidgetManager:
                 if not window or self.stopping:
                     return
                 # Serialize initial positioning with hide/close requests.
+                self._prepare_native(widget_id, window)
                 self._place(widget_id)
                 window.show()
                 self._place(widget_id)
@@ -335,6 +385,10 @@ class WidgetManager:
 
     def _closed(self, widget_id, window):
         with self.lock:
+            native = self._native_forms.get(widget_id)
+            if native and native[0] is window:
+                self._native_forms.pop(widget_id)
+                native[1].HandleCreated -= native[2]
             registered = self.windows.get(widget_id) is window
             if registered:
                 self.windows.pop(widget_id, None)

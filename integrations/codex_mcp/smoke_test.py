@@ -147,6 +147,12 @@ async def exercise(fixture=False, url=None):
             items = await call("list_items", {"start": tomorrow["date"],
                 "end": (datetime.fromisoformat(tomorrow["date"]) + timedelta(days=1)).date().isoformat()})
             assert items["total"] == 1
+            silent = await call("create_event", {**args, "request_id": str(uuid4()), "remind_before_minutes": None})
+            assert silent["ok"] and silent["item"]["reminders"] == []
+            early = await call("create_event", {**args, "request_id": str(uuid4()), "remind_before_minutes": 20})
+            early_reminders = early["item"]["reminders"]
+            assert early["ok"] and len(early_reminders) == 1
+            assert datetime.fromisoformat(early_reminders[0]["remind_at"]).astimezone(ZoneInfo("Europe/Kyiv")).strftime("%H:%M") == "10:40"
             task = await call("create_task", {"title": "Підготувати матеріали", "request_id": str(uuid4())})
             assert task["ok"]
             report_day = (datetime.now(ZoneInfo("Europe/Kyiv")) - timedelta(days=1)).date().isoformat()

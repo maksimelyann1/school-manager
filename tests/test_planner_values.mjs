@@ -1,11 +1,30 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { plannerEditorValues, plannerGoogleDefaults } from '../frontend/src/utils/plannerValues.js'
+import { plannerEditorValues, plannerGoogleDefaults, plannerReminderDefaults } from '../frontend/src/utils/plannerValues.js'
 
 const connectedGoogle = { connection: { state: 'connected' }, calendars: [
     { id: 1, visible: true, writable: true },
     { id: 2, visible: true, writable: true, managed: true },
 ] }
+
+test('event notifications inherit calendar preferences, including read-only imports', () => {
+    const settings = { defaults: { system: true, telegram: false, minutes_before: 10, all_day_time: '08:30' }, calendars: [
+        { calendar_id: 4, preferences: { system: false, telegram: true, minutes_before: 30 } },
+    ] }
+    assert.deepEqual(plannerReminderDefaults({ kind: 'event' }, settings), settings.defaults)
+    const imported = plannerReminderDefaults({ kind: 'event', source: 'google', google_enabled: false, google_calendar_id: 4 }, settings)
+    assert.deepEqual(imported, { system: false, telegram: true, minutes_before: 30, all_day_time: '08:30' })
+    assert.equal(plannerReminderDefaults({ kind: 'event', google_calendar_id: 4, google_enabled: false }, settings).system, true)
+    assert.equal(plannerReminderDefaults({ kind: 'task', google_enabled: true, google_calendar_id: 4 }, settings).telegram, false)
+})
+
+test('a working second Google account remains available when primary needs reauthentication', () => {
+    const google = { connection: { id: 'first', state: 'reauth' }, connections: [{ id: 'first', state: 'reauth' }, { id: 'second', state: 'connected' }], calendars: [
+        { id: 1, visible: true, writable: true, managed: true, connection_state: 'reauth' },
+        { id: 2, visible: true, writable: true, connection_state: 'connected' },
+    ] }
+    assert.equal(plannerGoogleDefaults({ kind: 'event', date: '2026-11-15' }, {}, google).google_calendar_id, 2)
+})
 
 test('new dated tasks and events default to the managed Google calendar', () => {
     for (const kind of ['task', 'event']) {

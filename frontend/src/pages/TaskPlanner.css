@@ -247,6 +247,30 @@
 .planner-reminders .planner-fields { margin-bottom: 8px; }
 .planner-reminder { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; padding: 8px 0; }
 .planner-reminder small { display: block; color: var(--text-secondary); }
+.planner-google + .planner-google { margin-top: 8px; }
+.planner-reminders--automatic { margin: 16px 0; padding: 14px 0 12px; border-bottom: 1px solid var(--border); }
+.planner-reminders__heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.planner-reminders__heading h3 { margin: 0; }
+.planner-reminders__heading > span { color: var(--text-secondary); font-size: 10px; text-align: right; }
+.planner-reminder-choices { display: grid; gap: 12px; }
+.planner-reminder-channels { display: flex; flex-wrap: wrap; gap: 12px 20px; }
+.planner-reminder-lead { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--text-secondary); font-size: 12px; }
+.planner-reminder-lead > .app-select { width: 190px; max-width: 65%; }
+.planner-reminder-lead .app-select-button { min-height: 34px; font-size: 12px; }
+.planner-reminders p.planner-reminders__time { margin: 10px 0 6px; color: var(--primary-light); font-size: 12px; }
+.planner-reminders__footnote { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.planner-reminders__footnote small { color: var(--text-secondary); font-size: 10px; line-height: 1.5; }
+.planner-reminders__footnote button { border: 0; background: transparent; padding: 2px 0; color: var(--primary-light); font: inherit; font-size: 11px; cursor: pointer; }
+.planner-reminder-settings { overflow: visible; }
+.planner-reminder-settings .planner-reminder-choices { max-width: 600px; margin: 14px 0; }
+.planner-all-day-reminder { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--text-secondary); }
+.planner .planner-all-day-reminder input { width: 110px; }
+.planner-reminder-calendars { margin: 14px 0; display: grid; gap: 10px; }
+.planner-reminder-calendar, .planner-google-account { padding: 12px 0; border-top: 1px solid var(--border); }
+.planner-reminder-calendar > div:first-child { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.planner-reminder-calendar small { color: var(--text-secondary); font-size: 11px; }
+.planner-google-account__heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; overflow-wrap: anywhere; }
+.planner-google-account .btn { font-size: 11px; padding: 5px 9px; }
 @media (max-width: 1120px) { .planner-layout { grid-template-columns: minmax(0, 1fr); } }
 @container (max-width: 1000px) { .planner-layout { grid-template-columns: minmax(0, 1fr); } }
 @container (max-width: 700px) { .planner-calendar-toolbar { display: flex; justify-content: space-between; } .planner-calendar-toolbar strong { order: -1; width: 100%; } }

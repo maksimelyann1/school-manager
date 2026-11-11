@@ -4,7 +4,8 @@ import json
 
 from fastapi import HTTPException
 
-from task_models import PlannerAttachment, PlannerExternalLink, PlannerReminder, PlannerSyncJob, PlannerConnection, PlannerCalendar
+from task_models import (PlannerAttachment, PlannerExternalLink, PlannerReminder, PlannerSyncJob,
+                         PlannerConnection, PlannerCalendar, PlannerReminderSetting, PlannerReminderOverride)
 
 
 def utc_now():
@@ -92,6 +93,9 @@ def serialize(item, db=None, related=None):
     if db is not None and item.google_calendar_id:
         calendar = db.get(PlannerCalendar, item.google_calendar_id)
         data['calendar_color'] = calendar.color if calendar else None
+    if db is not None:
+        from services.planner.reminder_policy import preferences_data
+        data.update(preferences_data(db, item))
     if db is not None or related is not None:
         job, link, reminders = related if related is not None else (
             db.query(PlannerSyncJob).filter_by(item_id=item.id).first(),
@@ -101,11 +105,13 @@ def serialize(item, db=None, related=None):
         data["sync_state"] = "pending" if legacy_conflict else job.state if job else "synced" if link else "local"
         data["sync_error"] = job.error if job and not legacy_conflict else None
         data["reminders"] = [{"id": r.id, "channel": r.channel, "remind_at": r.remind_at,
-                               "state": r.state, "error": r.error} for r in reminders]
+                               "state": r.state, "error": r.error, "generated": bool(r.generated),
+                               "occurrence_key": r.occurrence_key, "occurrence_start": r.occurrence_start} for r in reminders]
     return data
 
 
 def serialize_many(items, db):
+    from services.planner.reminder_policy import decoded, preferences_data
     ids = [item.id for item in items]
     if not ids:
         return []
@@ -118,6 +124,15 @@ def serialize_many(items, db):
     for file in db.query(PlannerAttachment).filter(PlannerAttachment.item_id.in_(ids)).order_by(PlannerAttachment.created_at):
         attachments.setdefault(file.item_id, []).append({"id": file.id, "name": file.original_filename, "size": file.size})
     result = [serialize(item, related=(jobs.get(item.id), links.get(item.id), reminders.get(item.id, []))) for item in items]
+    settings = {row.scope: decoded(row.preferences, {}) for row in db.query(PlannerReminderSetting)} if any(
+        item.start_date or item.reminder_preferences for item in items) else {}
+    overrides = {}
+    series_ids = [item.id for item in items if item.recurrence and item.recurrence != '[]']
+    if series_ids:
+        for row in db.query(PlannerReminderOverride).filter(PlannerReminderOverride.item_id.in_(series_ids)):
+            overrides.setdefault(row.item_id, []).append(row)
+    for item, data in zip(items, result):
+        data.update(preferences_data(db, item, settings, overrides.get(item.id, [])))
     calendar_ids = {item.google_calendar_id for item in items if item.google_calendar_id}
     calendar_colors = {calendar.id: calendar.color for calendar in
                        db.query(PlannerCalendar).filter(PlannerCalendar.id.in_(calendar_ids))} if calendar_ids else {}
@@ -127,7 +142,8 @@ def serialize_many(items, db):
     return result
 
 
-def update_reminders(db, item, old):
+def update_reminders(db, item, old, *, reconcile_policy=True):
+    from services.planner.reminder_policy import reconcile_item_reminders
     if item.status != "open" or (old.get('date') and not item.start_date):
         cancel_reminders(db, item)
         return
@@ -137,11 +153,15 @@ def update_reminders(db, item, old):
     if before and after != before:
         if bool(old.get("time")) != bool(item.start_at):
             cancel_reminders(db, item)
+            if reconcile_policy:
+                reconcile_item_reminders(db, item)
             return
         shift = datetime.fromisoformat(after) - datetime.fromisoformat(before)
     rows = db.query(PlannerReminder).filter_by(item_id=item.id).order_by(
         PlannerReminder.remind_at.desc() if shift > timedelta(0) else PlannerReminder.remind_at).all()
     for r in rows:
+        if r.generated:
+            continue
         if r.state in {"sent", "cancelled", "cancel_pending", "missed", "elapsed"}:
             continue
         if not item.start_at and shift:
@@ -165,6 +185,8 @@ def update_reminders(db, item, old):
             else:
                 raise HTTPException(409, 'На новий час уже є інше нагадування. Спочатку скасуйте його')
         db.flush([r])
+    if reconcile_policy:
+        reconcile_item_reminders(db, item)
 
 
 def queue_sync(db, item):
@@ -179,7 +201,7 @@ def queue_sync(db, item):
     job = db.query(PlannerSyncJob).filter_by(item_id=item.id).first()
     if job is None:
         job = PlannerSyncJob(item_id=item.id, revision=item.revision)
-        calendar = db.get(PlannerCalendar, link.calendar_id) if link else None
+        calendar = db.get(PlannerCalendar, link.calendar_id if link else item.google_calendar_id) if link or item.google_calendar_id else None
         connection = db.query(PlannerConnection).filter(PlannerConnection.state.in_(['connected', 'reauth', 'error'])).first()
         job.connection_id = item.google_connection_id or (calendar.connection_id if calendar else connection.id if connection else None)
         item.google_connection_id = job.connection_id

@@ -222,7 +222,7 @@ class TelegramReminderTests(PlannerFixture):
 
     def test_recovered_scheduled_message_reuses_id(self):
         self.reminder.state = 'uncertain'; self.reminder.random_id = '123'; self.db.commit()
-        message = SimpleNamespace(id=77, message=reminders.reminder_text(self.item, self.reminder))
+        message = SimpleNamespace(id=77, message=f'Старий текст\nНагадування №{self.reminder.id[:12]}')
         self.client_tg.invoke.side_effect = [SimpleNamespace(messages=[message]), SimpleNamespace(updates=[])]
         self.run_reminder()
         self.assertEqual(self.reminder.scheduled_message_id, 77)

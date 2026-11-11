@@ -1,10 +1,10 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import secrets
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, or_
 
 from pyrogram import raw
-from pyrogram.errors import FloodWait, RPCError
+from pyrogram.errors import FloodWait, MessageNotModified, RPCError, ScheduleDateTooLate, ScheduleTooMuch
 
 from database import SessionLocal
 from logger import log_event
@@ -12,15 +12,45 @@ from pyrogram_client import pyrogram_manager
 from system_notifications import show_system_notification
 from task_models import PlannerItem, PlannerReminder
 from telegram_send_queue import telegram_send_queue
-from services.planner.items import utc_now, serialize
+from services.planner.items import utc_now, serialize, zone
 
 reminder_lock = asyncio.Lock()
+telegram_reminder_lock = asyncio.Lock()
 
 
 def reminder_text(item, reminder):
     value = serialize(item)
+    if reminder.occurrence_start:
+        start = datetime.fromisoformat(reminder.occurrence_start).astimezone(zone(item.timezone))
+        value['date'], value['time'] = start.date().isoformat(), start.strftime('%H:%M') if item.start_at else None
     details = ' '.join(part for part in (value['date'], value['time']) if part)
-    return f'🔔 {item.title}\n{details}\n\nНагадування №{reminder.id[:12]}'
+    return f'🔔 {item.title}\n{details}'
+
+
+def scheduled_timestamp(message):
+    scheduled = getattr(message, 'date', None)
+    return int(scheduled.timestamp()) if isinstance(scheduled, datetime) else scheduled
+
+
+def match_scheduled_message(db, reminder, history):
+    """Accept a known ID, a legacy marker, or one unclaimed exact request match."""
+    if reminder.scheduled_message_id:
+        return next((message for message in history if message.id == reminder.scheduled_message_id), None)
+    legacy = [message for message in history if f'Нагадування №{reminder.id[:12]}' in (getattr(message, 'message', '') or '')]
+    if len(legacy) == 1:
+        return legacy[0]
+    if not reminder.message_text or not reminder.message_schedule_at:
+        return None
+    claimed = {row.scheduled_message_id for row in db.query(PlannerReminder).filter(
+        PlannerReminder.id != reminder.id, PlannerReminder.account_id == reminder.account_id,
+        PlannerReminder.scheduled_message_id.isnot(None))}
+    target = int(datetime.fromisoformat(reminder.message_schedule_at).timestamp())
+    matches = []
+    for message in history:
+        if (message.id not in claimed and getattr(message, 'message', None) == reminder.message_text
+                and scheduled_timestamp(message) == target):
+            matches.append(message)
+    return matches[0] if len(matches) == 1 else None
 
 
 async def scheduled_history(client, peer):
@@ -35,18 +65,32 @@ async def process_telegram(db, item, reminder, now):
     me = await client.get_me()
     if reminder.account_id and reminder.account_id != str(me.id):
         reminder.error = 'Нагадування належить іншому Telegram-акаунту. Підключіть його для зміни'
+        reminder.next_attempt_at = (now + timedelta(minutes=5)).isoformat()
         db.commit()
         return
     reminder.account_id = str(me.id)
     peer = await client.resolve_peer(me.id)
     target = datetime.fromisoformat(reminder.remind_at)
+    text = reminder_text(item, reminder)
     if reminder.state in {'uncertain', 'cancel_pending'} or reminder.scheduled_message_id:
         history = await scheduled_history(client, peer)
-        match = next((m for m in history if (reminder.scheduled_message_id and m.id == reminder.scheduled_message_id) or f'Нагадування №{reminder.id[:12]}' in (getattr(m, 'message', '') or '')), None)
+        match = match_scheduled_message(db, reminder, history)
         if match:
             reminder.scheduled_message_id = match.id
+            if (reminder.state != 'cancel_pending' and target > now and getattr(match, 'message', None) == text
+                    and scheduled_timestamp(match) == int(target.timestamp())):
+                reminder.state, reminder.text_version = 'scheduled', 1
+                reminder.error, reminder.next_attempt_at = None, None
+                reminder.updated_at = utc_now()
+                db.commit()
+                return
         elif reminder.state == 'cancel_pending':
-            reminder.state = 'cancelled'
+            submitted_at = datetime.fromisoformat(reminder.message_schedule_at) if reminder.message_schedule_at else target
+            if not reminder.scheduled_message_id and reminder.random_id and submitted_at > now:
+                reminder.error = 'Telegram не підтвердив скасування. Перевірте відкладені повідомлення у «Збереженому»'
+                reminder.next_attempt_at = (now + timedelta(minutes=5)).isoformat()
+            else:
+                reminder.state = 'cancelled'
             reminder.updated_at = utc_now()
             db.commit()
             return
@@ -72,19 +116,21 @@ async def process_telegram(db, item, reminder, now):
         request = raw.functions.messages.DeleteScheduledMessages(peer=peer, id=[reminder.scheduled_message_id])
     elif reminder.scheduled_message_id:
         request = raw.functions.messages.EditMessage(peer=peer, id=reminder.scheduled_message_id,
-            message=reminder_text(item, reminder), schedule_date=int(target.timestamp()))
+            message=text, schedule_date=int(target.timestamp()))
     else:
         request = raw.functions.messages.SendMessage(peer=peer, random_id=int(reminder.random_id),
-            message=reminder_text(item, reminder), schedule_date=int(target.timestamp()))
+            message=text, schedule_date=int(target.timestamp()))
     if desired_state != 'cancel_pending':
         reminder.state = 'uncertain'
+        reminder.message_text, reminder.message_schedule_at, reminder.text_version = text, target.isoformat(), 1
     reminder.updated_at = utc_now()
     db.commit()
 
     async def send():
         db.refresh(reminder)
         db.refresh(item)
-        if desired_state != 'cancel_pending' and (reminder.revision != revision or reminder.state == 'cancel_pending' or item.deleted_at or item.status != 'open'):
+        if desired_state != 'cancel_pending' and (reminder.revision != revision or reminder.remind_at != target.isoformat()
+                or reminder.state in {'cancelled', 'cancel_pending'} or item.deleted_at or item.status != 'open'):
             return {'ok': False, 'stale': True}
         if desired_state != 'cancel_pending' and target <= datetime.now(timezone.utc):
             return {'ok': False, 'expired': True}
@@ -95,8 +141,17 @@ async def process_telegram(db, item, reminder, now):
                 if isinstance(event, raw.types.UpdateNewScheduledMessage):
                     message_id = event.message.id
             return {'ok': True, 'message_id': message_id}
+        except MessageNotModified:
+            return {'ok': True, 'message_id': reminder.scheduled_message_id}
         except FloodWait as err:
-            return {'ok': False, 'definite': True, 'delay': max(60, err.value), 'description': 'Telegram обмежив частоту. Повторимо пізніше'}
+            return {'ok': False, 'definite': True, 'temporary': True, 'delay': max(60, err.value),
+                    'description': 'Telegram обмежив частоту. Повторимо пізніше'}
+        except ScheduleTooMuch:
+            return {'ok': False, 'definite': True, 'temporary': True, 'delay': 900,
+                    'description': 'Черга відкладених повідомлень Telegram заповнена. Повторимо пізніше'}
+        except ScheduleDateTooLate:
+            return {'ok': False, 'definite': True, 'temporary': True, 'delay': 86400,
+                    'description': 'Telegram поки не приймає таку далеку дату. Повторимо пізніше'}
         except RPCError as err:
             return {'ok': False, 'definite': getattr(err, 'CODE', 500) < 500 and 'RANDOM_ID_DUPLICATE' not in str(err), 'description': f'Telegram відхилив нагадування ({type(err).__name__})'}
         except Exception:
@@ -105,7 +160,7 @@ async def process_telegram(db, item, reminder, now):
     result = await telegram_send_queue.run(f'Нагадування {reminder.id[:12]}', send, retries=0, module='Planner')
     db.refresh(reminder)
     if result.get('stale'):
-        if reminder.state != 'cancel_pending':
+        if reminder.state not in {'cancelled', 'cancel_pending'}:
             reminder.state = 'pending'
         db.commit()
         return
@@ -121,62 +176,74 @@ async def process_telegram(db, item, reminder, now):
             reminder.state = 'scheduled' if reminder.scheduled_message_id else 'uncertain'
         reminder.error = None
     else:
-        reminder.attempts += 1
+        if not result.get('temporary'):
+            reminder.attempts += 1
         reminder.error = result['description']
         if reminder.state != 'cancel_pending' and result.get('definite'):
-            reminder.state = 'error' if reminder.attempts >= 5 else 'pending'
+            reminder.state = 'error' if reminder.attempts >= 5 and not result.get('temporary') else 'pending'
         reminder.next_attempt_at = (now + timedelta(seconds=result.get('delay', min(3600, 60 * 2 ** min(reminder.attempts, 5))))).isoformat()
     reminder.updated_at = utc_now()
     db.commit()
 
 
-async def process_reminders():
+def defer_after_error(db, reminder_id, now, error):
+    db.rollback()
+    reminder = db.get(PlannerReminder, reminder_id)
+    if not reminder:
+        return
+    message = f'Не вдалося обробити нагадування ({type(error).__name__})'
+    if reminder.error != message:
+        log_event('ERROR', 'Planner', f'{message}, ID {reminder.id}')
+    reminder.error = message
+    reminder.next_attempt_at = (now + timedelta(minutes=5)).isoformat()
+    db.commit()
+
+
+def ready_reminders(db, channel, now):
+    return db.query(PlannerReminder).filter(
+        PlannerReminder.channel == channel,
+        or_(PlannerReminder.next_attempt_at.is_(None), PlannerReminder.next_attempt_at <= now.isoformat()),
+    )
+
+
+async def process_system_reminders():
     if reminder_lock.locked():
         return
     async with reminder_lock:
         db = SessionLocal()
         try:
             now = datetime.now(timezone.utc)
-            rows = db.query(PlannerReminder).filter(PlannerReminder.state.in_(['pending', 'scheduled', 'uncertain', 'cancel_pending']), or_(
-                and_(PlannerReminder.channel == 'telegram', PlannerReminder.state != 'scheduled'),
-                PlannerReminder.remind_at <= now.isoformat())).order_by(PlannerReminder.remind_at).limit(200).all()
+            from services.planner.reminder_policy import reconcile_calendar_reminders
+            reconcile_calendar_reminders(db, now)
+            db.commit()
+            rows = ready_reminders(db, 'system', now).filter(PlannerReminder.state == 'pending',
+                PlannerReminder.remind_at <= now.isoformat()).order_by(PlannerReminder.remind_at).limit(200).with_entities(PlannerReminder.id).all()
             missed = 0
-            for reminder in rows:
-                if reminder.next_attempt_at and reminder.next_attempt_at > now.isoformat():
-                    continue
-                item = db.get(PlannerItem, reminder.item_id)
-                if not item:
-                    continue
+            for (reminder_id,) in rows:
                 try:
-                    if reminder.channel == 'telegram':
-                        # Future confirmed messages need no polling until edited or due.
-                        if reminder.state != 'scheduled' or reminder.remind_at <= now.isoformat():
-                            await process_telegram(db, item, reminder, now)
-                    elif reminder.remind_at <= now.isoformat():
-                        if item.deleted_at or item.status != 'open':
-                            reminder.state = 'cancelled'
-                        elif now - datetime.fromisoformat(reminder.remind_at) > timedelta(minutes=5):
-                            reminder.state = 'missed'
-                            missed += 1
-                        else:
-                            reminder.state = 'sent'
-                            reminder.updated_at = utc_now()
-                            db.commit()  # At-most-once local notification after process restart.
-                            shown = await asyncio.to_thread(show_system_notification, 'Нагадування · School Manager',
-                                                            item.title, target=f'/tasks?item_id={item.id}')
-                            if not shown:
-                                reminder.state, reminder.error = 'missed', 'Системні сповіщення вимкнені або недоступні'
+                    reminder = db.get(PlannerReminder, reminder_id, populate_existing=True)
+                    if not reminder or reminder.state != 'pending' or reminder.remind_at > now.isoformat():
+                        continue
+                    item = db.get(PlannerItem, reminder.item_id)
+                    if not item:
+                        continue
+                    if item.deleted_at or item.status != 'open':
+                        reminder.state = 'cancelled'
+                    elif now - datetime.fromisoformat(reminder.remind_at) > timedelta(minutes=5):
+                        reminder.state = 'missed'
+                        missed += 1
+                    else:
+                        reminder.state = 'sent'
                         reminder.updated_at = utc_now()
-                        db.commit()
-                except Exception as error:
-                    db.rollback()
-                    reminder = db.get(PlannerReminder, reminder.id)
-                    message = f'Не вдалося обробити нагадування ({type(error).__name__})'
-                    if reminder.error != message:
-                        log_event('ERROR', 'Planner', f'{message}, ID {reminder.id}')
-                    reminder.error = message
-                    reminder.next_attempt_at = (now + timedelta(minutes=5)).isoformat()
+                        db.commit()  # At-most-once local notification after process restart.
+                        shown = await asyncio.to_thread(show_system_notification, 'Нагадування · School Manager',
+                                                        item.title, target=f'/tasks?item_id={item.id}')
+                        if not shown:
+                            reminder.state, reminder.error = 'missed', 'Системні сповіщення вимкнені або недоступні'
+                    reminder.updated_at = utc_now()
                     db.commit()
+                except Exception as error:
+                    defer_after_error(db, reminder_id, now, error)
             if missed:
                 await asyncio.to_thread(show_system_notification, 'Пропущені нагадування',
                                         f'Поки застосунок був неактивний, минув час {missed} нагадувань. Перегляньте задачник.',
@@ -188,7 +255,39 @@ async def process_reminders():
             db.close()
 
 
+async def process_telegram_reminders():
+    if telegram_reminder_lock.locked() or not pyrogram_manager.is_connected or not pyrogram_manager.client:
+        return
+    async with telegram_reminder_lock:
+        with SessionLocal() as db:
+            now = datetime.now(timezone.utc)
+            # An independent worker keeps slow network requests away from desktop alerts.
+            db.query(PlannerReminder).filter_by(channel='telegram', state='scheduled', text_version=0).update({'state': 'pending'})
+            db.commit()
+            rows = ready_reminders(db, 'telegram', now).filter(or_(
+                PlannerReminder.state.in_(['pending', 'uncertain', 'cancel_pending']),
+                and_(PlannerReminder.state == 'scheduled', PlannerReminder.remind_at <= now.isoformat()),
+            )).order_by(case((PlannerReminder.state == 'cancel_pending', 0), else_=1),
+                        PlannerReminder.remind_at).limit(40).with_entities(PlannerReminder.id).all()
+            for (reminder_id,) in rows:
+                try:
+                    reminder = db.get(PlannerReminder, reminder_id, populate_existing=True)
+                    if not reminder or reminder.state not in {'pending', 'scheduled', 'uncertain', 'cancel_pending'}:
+                        continue
+                    item = db.get(PlannerItem, reminder.item_id)
+                    if item:
+                        await process_telegram(db, item, reminder, now)
+                except Exception as error:
+                    defer_after_error(db, reminder_id, now, error)
+
+
+async def process_reminders():
+    await process_system_reminders()
+    await process_telegram_reminders()
+
+
 def init_scheduler(scheduler):
     from services.planner.google_sync import sync_google
-    scheduler.add_job(process_reminders, 'interval', seconds=60, id='planner_reminders', replace_existing=True, max_instances=1, coalesce=True)
+    scheduler.add_job(process_system_reminders, 'interval', seconds=60, id='planner_reminders', replace_existing=True, max_instances=1, coalesce=True)
+    scheduler.add_job(process_telegram_reminders, 'interval', seconds=60, id='planner_telegram_reminders', replace_existing=True, max_instances=1, coalesce=True)
     scheduler.add_job(sync_google, 'interval', seconds=60, id='planner_google', replace_existing=True, max_instances=1, coalesce=True)

@@ -14,6 +14,8 @@ from sqlalchemy import update
 from database import SessionLocal
 from task_models import PlannerCalendar, PlannerConnection, PlannerExternalLink, PlannerItem, PlannerSyncJob
 from services.planner.google_auth import access_token
+from services.planner.google_accounts import (active_connections, can_read_events, combined_sync_result,
+    READABLE_EVENT_ROLES, reconcile_reminders, refresh_calendar_list)
 from services.planner.google_errors import safe_google_error
 from services.planner.description import from_google, to_google
 from services.planner.colors import event_color, google_color_id
@@ -228,13 +230,13 @@ def reconcile_pending(db, calendar, item, link, job, event):
     return False
 
 
-def apply_remote(db, calendar, event, link=None):
+def apply_remote(db, calendar, event, link=None, *, reconcile_policy=True):
     link = link or db.query(PlannerExternalLink).filter_by(calendar_id=calendar.id, event_id=event['id']).first()
     if event.get('status') == 'cancelled' and not event.get('recurringEventId'):
         for occurrence in db.query(PlannerExternalLink).filter_by(calendar_id=calendar.id):
             snapshot = json.loads(occurrence.snapshot or '{}')
             if snapshot.get('recurringEventId') == event['id']:
-                apply_remote(db, calendar, {**snapshot, 'id': occurrence.event_id, 'status': 'cancelled', 'updated': event.get('updated'), 'etag': event.get('etag', 'series-deleted')}, occurrence)
+                apply_remote(db, calendar, {**snapshot, 'id': occurrence.event_id, 'status': 'cancelled', 'updated': event.get('updated'), 'etag': event.get('etag', 'series-deleted')}, occurrence, reconcile_policy=reconcile_policy)
     if not link and event.get('status') == 'cancelled':
         original = event.get('originalStartTime', {})
         if event.get('recurringEventId') and (original.get('date') or original.get('dateTime')):
@@ -315,7 +317,7 @@ def apply_remote(db, calendar, event, link=None):
         if not changed.rowcount:
             raise HTTPException(503, 'Подія щойно змінилася. Синхронізація автоматично повториться')
         db.refresh(item)
-        update_reminders(db, item, old)
+        update_reminders(db, item, old, reconcile_policy=reconcile_policy)
     item.completed_at = now if item.status == 'done' else None
     link.etag, link.snapshot, link.conflict = event.get('etag'), json.dumps(event), None
 
@@ -366,10 +368,12 @@ async def pull_calendar(db, api, calendar):
                 confirmations.append((link, event))
         calendar.sync_window_start = now.isoformat()
     for event in events:
-        apply_remote(db, calendar, event)
+        apply_remote(db, calendar, event, reconcile_policy=False)
         db.flush()
     for link, event in confirmations:
-        apply_remote(db, calendar, event, link)
+        apply_remote(db, calendar, event, link, reconcile_policy=False)
+    if events or confirmations:
+        reconcile_reminders(db)
     calendar.sync_token, calendar.last_sync_at = token, utc_now()
     calendar.sync_format = format_version
     db.commit()
@@ -470,113 +474,144 @@ async def push_job(db, api, calendar, job):
             raise
 
 
-async def sync_google(force=False):
+async def sync_google(force=False, connection_id=None):
     if sync_lock.locked():
         return {'state': 'busy'}
     async with sync_lock:
-        db = SessionLocal()
-        api = None
-        stage = 'оновлення доступу'
-        context_id = None
-        try:
-            connection = db.query(PlannerConnection).filter(PlannerConnection.state.in_(['connected', 'error', 'reauth'])).first()
-            if not connection:
-                return {'state': 'disconnected'}
-            if connection.state == 'reauth':
-                return {'state': 'reauth', 'error': 'Доступ Google завершився. Підключіть акаунт повторно'}
-            now = utc_now()
-            if not force and connection.next_sync_at and connection.next_sync_at > now:
-                return {'state': 'waiting'}
-            api = GoogleAPI(await access_token(connection.account_id))
+        with SessionLocal() as db:
+            connections = active_connections(db)
+            account_ids = [connection.id for connection in connections
+                           if connection_id is None or connection.id == connection_id]
+        results = []
+        for account_id in account_ids:
+            try:
+                result = await sync_connection(account_id, force=force)
+            except Exception as error:
+                from logger import log_event
+                log_event('ERROR', 'Planner', f'Не вдалося завершити синхронізацію акаунта; {safe_google_error(error)}')
+                result = {'state': 'error', 'error': 'Не вдалося завершити синхронізацію Google-акаунта'}
+            results.append({**result, 'connection_id': account_id})
+        return combined_sync_result(results)
+
+
+async def sync_connection(connection_id, force=False):
+    db = SessionLocal()
+    api = None
+    stage = 'оновлення доступу'
+    context_id = None
+    try:
+        connection = db.get(PlannerConnection, connection_id)
+        if not connection or connection.state == 'disconnected':
+            return {'state': 'disconnected'}
+        if connection.state == 'reauth':
+            return {'state': 'reauth', 'error': 'Доступ Google завершився. Підключіть акаунт повторно'}
+        now = utc_now()
+        if not force and connection.next_sync_at and connection.next_sync_at > now:
+            return {'state': 'waiting'}
+        api = GoogleAPI(await access_token(connection.account_id))
+        calendars = db.query(PlannerCalendar).filter_by(connection_id=connection.id).all()
+        if not calendars:
+            stage = 'пошук календарів акаунта'
+            await refresh_calendar_list(db, connection, api)
             calendars = db.query(PlannerCalendar).filter_by(connection_id=connection.id).all()
-            legacy_links = db.query(PlannerExternalLink).join(PlannerCalendar,
-                PlannerCalendar.id == PlannerExternalLink.calendar_id).filter(
-                PlannerCalendar.connection_id == connection.id, PlannerExternalLink.conflict.isnot(None)).limit(50).all()
-            retry_soon = len(legacy_links) == 50
-            for link in legacy_links:
-                calendar = next(cal for cal in calendars if cal.id == link.calendar_id)
-                stage, context_id = 'автоматичне узгодження події', link.id
-                try:
-                    remote = await api.request('GET', event_path(calendar, link.event_id))
-                except GoogleError as err:
-                    if err.status not in {404, 410}:
-                        raise
-                    remote = {'id': link.event_id, 'etag': 'deleted', 'status': 'cancelled'}
-                apply_remote(db, calendar, remote, link)
-                db.commit()
-            for calendar in calendars:
-                if calendar.managed or calendar.visible:
-                    stage, context_id = 'читання календаря', calendar.id
-                    await pull_calendar(db, api, calendar)
-            if calendars:
-                jobs = db.query(PlannerSyncJob).filter(PlannerSyncJob.state != 'error',
-                    (PlannerSyncJob.connection_id == connection.id) | PlannerSyncJob.connection_id.is_(None)).limit(50).all()
-                for job in jobs:
-                    if not job.next_attempt_at or job.next_attempt_at <= now:
-                        item = db.get(PlannerItem, job.item_id)
-                        link = db.query(PlannerExternalLink).filter_by(item_id=job.item_id).first()
-                        calendar_id = link.calendar_id if link else item.google_calendar_id if item else None
-                        calendar = next((cal for cal in calendars if cal.id == calendar_id), None)
-                        if not calendar:
-                            calendar = next((cal for cal in calendars if cal.managed), None) if calendar_id is None else None
-                        if not item or item.read_only or not calendar or not (calendar.managed or calendar.writable):
-                            continue
-                        try:
-                            stage, context_id = 'відправка зміни події', job.id
-                            job_id = job.id
-                            await push_job(db, api, calendar, job)
-                            retry_soon = retry_soon or db.query(PlannerSyncJob).filter_by(id=job_id, state='pending').first() is not None
-                        except GoogleError as err:
-                            if err.status != 400:
-                                raise
-                            job.state = 'error'
-                            job.error = ('Цей календар не підтримує Google Meet. Приберіть Meet і збережіть подію повторно.'
-                                if 'conference' in err.reason.lower() else 'Google відхилив параметри події. Перевірте гостей і повторення та збережіть знову.')
-                            link = db.query(PlannerExternalLink).filter_by(item_id=job.item_id).first()
-                            if link:
-                                link.pending_snapshot, link.pending_revision = None, None
-                                if not link.etag:
-                                    db.delete(link)
-                            db.commit()
-            connection.last_sync_at, connection.last_error = utc_now(), None
-            connection.state, connection.sync_attempts = 'connected', 0
-            interval = 5 if time.monotonic() - last_activity < 90 else 15
-            connection.next_sync_at = (datetime.now(timezone.utc) + timedelta(minutes=interval)).isoformat()
-            pending_meet = db.query(PlannerItem).filter_by(google_connection_id=connection.id, deleted_at=None, meet_requested=1).all()
-            if any(json.loads(item.conference_data or '{}').get('createRequest', {}).get('status', {}).get('statusCode') == 'pending' for item in pending_meet):
-                connection.next_sync_at = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
-            if retry_soon:
-                connection.next_sync_at = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+        legacy_links = db.query(PlannerExternalLink).join(PlannerCalendar,
+            PlannerCalendar.id == PlannerExternalLink.calendar_id).filter(
+            PlannerCalendar.connection_id == connection.id, PlannerCalendar.access_role.in_(READABLE_EVENT_ROLES),
+            PlannerExternalLink.conflict.isnot(None)).limit(50).all()
+        retry_soon = len(legacy_links) == 50
+        for link in legacy_links:
+            calendar = next(cal for cal in calendars if cal.id == link.calendar_id)
+            stage, context_id = 'автоматичне узгодження події', link.id
+            try:
+                remote = await api.request('GET', event_path(calendar, link.event_id))
+            except GoogleError as err:
+                if err.status not in {404, 410}:
+                    raise
+                remote = {'id': link.event_id, 'etag': 'deleted', 'status': 'cancelled'}
+            apply_remote(db, calendar, remote, link)
             db.commit()
-            return {'state': 'connected'}
-        except Exception as err:
-            db.rollback()
-            from logger import log_event
-            status = (err.status if isinstance(err, GoogleError) else err.status_code if isinstance(err, HTTPException)
-                      else err.response.status_code if isinstance(err, httpx.HTTPStatusError) else 0)
-            rate_limited = status == 429 or (status == 403 and isinstance(err, GoogleError) and
-                any(reason in err.reason.lower() for reason in ('quota', 'rate limit', 'ratelimit')))
-            message = ('Доступ Google завершився. Підключіть акаунт повторно' if status == 401 else
-                'Google тимчасово обмежив запити. Синхронізація повториться пізніше' if rate_limited else
-                'Google не дозволив доступ до календаря. Оновіть дозволи або список календарів' if status == 403 else
-                err.detail if isinstance(err, HTTPException) and status == 503 else
-                'Не вдалося синхронізувати Google Календар. Зміни збережено на комп’ютері')
-            connection = db.query(PlannerConnection).filter(PlannerConnection.state.in_(['connected', 'error'])).first()
-            if connection:
-                if connection.last_error != message:
-                    log_event('ERROR', 'Planner', f'{message}. Етап: {stage}, ID {context_id or "-"}; '
-                              f'{safe_google_error(err)}')
-                connection.last_error = message
-                connection.sync_attempts += 1
-                delay = min(3600, 60 * 2 ** min(connection.sync_attempts, 6)) + random.randint(0, 30)
-                connection.next_sync_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
-                if status == 401:
-                    connection.state = 'reauth'
-                elif connection.sync_attempts >= 6:
-                    connection.state = 'error'
-                db.commit()
-            return {'state': 'error', 'error': message}
-        finally:
+        for calendar in calendars:
+            if can_read_events(calendar.access_role):
+                stage, context_id = 'читання календаря', calendar.id
+                await pull_calendar(db, api, calendar)
+        if calendars:
+            single_account = db.query(PlannerConnection.id).limit(2).count() == 1
+            jobs = db.query(PlannerSyncJob).filter(PlannerSyncJob.state != 'error',
+                (PlannerSyncJob.connection_id == connection.id) | PlannerSyncJob.connection_id.is_(None)).limit(50).all()
+            for job in jobs:
+                if not job.next_attempt_at or job.next_attempt_at <= now:
+                    item = db.get(PlannerItem, job.item_id)
+                    if item and item.google_connection_id and item.google_connection_id != connection.id:
+                        continue
+                    link = db.query(PlannerExternalLink).filter_by(item_id=job.item_id).first()
+                    calendar_id = link.calendar_id if link else item.google_calendar_id if item else None
+                    calendar = next((cal for cal in calendars if cal.id == calendar_id), None)
+                    if calendar_id is None:
+                        if not (job.connection_id or (item and item.google_connection_id) or single_account):
+                            job.state = 'error'
+                            job.error = 'Виберіть Google Календар у події та збережіть її повторно'
+                            continue
+                        calendar = next((cal for cal in calendars if cal.managed), None)
+                    if not item or item.read_only or not calendar or not (calendar.managed or calendar.writable):
+                        continue
+                    try:
+                        stage, context_id = 'відправка зміни події', job.id
+                        job_id = job.id
+                        await push_job(db, api, calendar, job)
+                        retry_soon = retry_soon or db.query(PlannerSyncJob).filter_by(id=job_id, state='pending').first() is not None
+                    except GoogleError as err:
+                        if err.status != 400:
+                            raise
+                        job.state = 'error'
+                        job.error = ('Цей календар не підтримує Google Meet. Приберіть Meet і збережіть подію повторно.'
+                            if 'conference' in err.reason.lower() else 'Google відхилив параметри події. Перевірте гостей і повторення та збережіть знову.')
+                        link = db.query(PlannerExternalLink).filter_by(item_id=job.item_id).first()
+                        if link:
+                            link.pending_snapshot, link.pending_revision = None, None
+                            if not link.etag:
+                                db.delete(link)
+                        db.commit()
+        connection.last_sync_at, connection.last_error = utc_now(), None
+        connection.state, connection.sync_attempts = 'connected', 0
+        interval = 5 if time.monotonic() - last_activity < 90 else 15
+        connection.next_sync_at = (datetime.now(timezone.utc) + timedelta(minutes=interval)).isoformat()
+        pending_meet = db.query(PlannerItem).filter_by(google_connection_id=connection.id, deleted_at=None, meet_requested=1).all()
+        if any(json.loads(item.conference_data or '{}').get('createRequest', {}).get('status', {}).get('statusCode') == 'pending' for item in pending_meet):
+            connection.next_sync_at = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+        if retry_soon:
+            connection.next_sync_at = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+        db.commit()
+        return {'state': 'connected'}
+    except Exception as err:
+        db.rollback()
+        from logger import log_event
+        status = (err.status if isinstance(err, GoogleError) else err.status_code if isinstance(err, HTTPException)
+                  else err.response.status_code if isinstance(err, httpx.HTTPStatusError) else 0)
+        rate_limited = status == 429 or (status == 403 and isinstance(err, GoogleError) and
+            any(reason in err.reason.lower() for reason in ('quota', 'rate limit', 'ratelimit')))
+        message = ('Доступ Google завершився. Підключіть акаунт повторно' if status == 401 else
+            'Google тимчасово обмежив запити. Синхронізація повториться пізніше' if rate_limited else
+            'Google не дозволив доступ до календаря. Оновіть дозволи або список календарів' if status == 403 else
+            err.detail if isinstance(err, HTTPException) and status == 503 else
+            'Не вдалося синхронізувати Google Календар. Зміни збережено на комп’ютері')
+        connection = db.get(PlannerConnection, connection_id)
+        if connection:
+            if connection.last_error != message:
+                log_event('ERROR', 'Planner', f'{message}. Етап: {stage}, ID {context_id or "-"}; '
+                          f'{safe_google_error(err)}')
+            connection.last_error = message
+            connection.sync_attempts += 1
+            delay = min(3600, 60 * 2 ** min(connection.sync_attempts, 6)) + random.randint(0, 30)
+            connection.next_sync_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+            if status == 401:
+                connection.state = 'reauth'
+            elif connection.sync_attempts >= 6:
+                connection.state = 'error'
+            db.commit()
+        return {'state': 'error', 'error': message}
+    finally:
+        try:
             if api:
                 await api.close()
+        finally:
             db.close()

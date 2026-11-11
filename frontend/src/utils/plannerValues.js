@@ -1,10 +1,22 @@
+export function writablePlannerCalendars(google) {
+    return (google?.calendars || []).filter(calendar => calendar.visible && calendar.writable &&
+        (!calendar.connection_state || ['connected', 'error'].includes(calendar.connection_state)))
+}
+
 export function plannerGoogleDefaults(form, current, google, syncPreference) {
-    if (current.id || !form.date || form.google_enabled || syncPreference === false ||
-        !['connected', 'error'].includes(google?.connection?.state)) return form
-    const calendars = (google.calendars || []).filter(calendar => calendar.visible && calendar.writable)
+    if (current.id || !form.date || (form.google_enabled ? form.google_calendar_id : syncPreference === false) ||
+        !(google?.connections || [google?.connection]).some(connection => ['connected', 'error'].includes(connection?.state))) return form
+    const calendars = writablePlannerCalendars(google)
     const calendar = calendars.find(calendar => calendar.id === form.google_calendar_id) ||
         calendars.find(calendar => calendar.managed) || calendars[0]
     return calendar ? { ...form, google_enabled: true, google_calendar_id: calendar.id } : form
+}
+
+export function plannerReminderDefaults(form, settings) {
+    const defaults = { system: form.kind === 'event', telegram: false, minutes_before: 0, all_day_time: '09:00', ...(settings?.defaults || {}) }
+    if (form.kind !== 'event') defaults.system = defaults.telegram = false
+    const calendar = (form.google_enabled || form.source === 'google') && settings?.calendars?.find(value => value.calendar_id === Number(form.google_calendar_id))
+    return { ...defaults, ...(form.kind === 'event' ? calendar?.preferences : {}) }
 }
 
 // Keep legacy metadata on existing records; the editor only changes calendar fields.

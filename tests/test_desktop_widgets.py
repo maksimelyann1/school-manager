@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,28 @@ SCREENS = [
     {'id': 'left', 'scale': 1.5, 'work': {'x': -2560, 'y': 0, 'width': 2560, 'height': 1400}},
     {'id': 'right', 'scale': 1, 'work': {'x': 1920, 'y': -400, 'width': 1920, 'height': 1040}},
 ]
+
+
+class NativeEvent:
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, handler):
+        self.handlers.append(handler)
+        return self
+
+    def __isub__(self, handler):
+        self.handlers.remove(handler)
+        return self
+
+    def emit(self, form):
+        for handler in self.handlers:
+            handler(form, None)
+
+
+def native_form():
+    return SimpleNamespace(HandleCreated=NativeEvent(), ShowInTaskbar=True, IsDisposed=False,
+                           IsHandleCreated=True, BeginInvoke=lambda action: action())
 
 
 class WidgetPlacementTests(unittest.TestCase):
@@ -148,6 +171,61 @@ class WidgetPersistenceTests(unittest.TestCase):
         bounds = resolve_position(manager._find(widget_id), SCREENS)
         self.assertEqual(bounds, {'x': 50, 'y': 60, 'width': 450, 'height': 538})
         with self.assertRaises(ValueError): manager.resize_delta(widget_id, float('nan'), 10, 1.25)
+
+    def test_widget_shell_style_prepared_before_show(self):
+        manager = self.manager()
+        widget_id = manager.create('calendar')['widgets'][0]['id']
+        form = native_form()
+        order = []
+        window = SimpleNamespace(show=lambda: order.append(('show', form.ShowInTaskbar)))
+        manager.windows[widget_id] = window
+        manager._native = lambda window, action: action(form)
+        manager._place = lambda widget_id: None
+        manager._bounds = lambda window: {'x': 50, 'y': 60, 'width': 400, 'height': 500}
+        with patch('desktop_widgets._set_widget_window_style', side_effect=lambda form: order.append(('style', form.ShowInTaskbar))):
+            manager._ready(widget_id)
+        self.assertEqual(order, [('style', False), ('show', False)])
+        self.assertEqual(self.logs, [])
+
+    def test_recreated_widget_handle_reapplies_style_without_duplicate_hooks(self):
+        manager = self.manager()
+        window = object()
+        form = native_form()
+        manager._native = lambda window, action: action(form)
+        with patch('desktop_widgets._set_widget_window_style') as style, patch.dict(sys.modules, {'System': SimpleNamespace(Action=lambda action: action)}):
+            manager._prepare_native('calendar', window)
+            manager._prepare_native('calendar', window)
+            self.assertEqual(len(form.HandleCreated.handlers), 1)
+            style.reset_mock()
+            form.HandleCreated.emit(form)
+            self.assertEqual(style.call_count, 2)
+            style.assert_called_with(form)
+
+    def test_closed_widget_releases_hook_without_changing_reopened_widget(self):
+        manager = self.manager()
+        old_window, new_window = object(), object()
+        old_form, form = native_form(), native_form()
+        manager._native = lambda window, action: action(old_form if window is old_window else form)
+        with patch('desktop_widgets._set_widget_window_style'):
+            manager._prepare_native('calendar', old_window)
+            manager._prepare_native('calendar', new_window)
+        self.assertEqual(old_form.HandleCreated.handlers, [])
+        manager._closed('calendar', old_window)
+        self.assertEqual(len(form.HandleCreated.handlers), 1)
+        self.assertIs(manager._native_forms['calendar'][0], new_window)
+        manager._closed('calendar', new_window)
+        self.assertEqual(form.HandleCreated.handlers, [])
+        self.assertNotIn('calendar', manager._native_forms)
+
+    def test_handle_style_failure_is_logged_without_raising_in_winforms_event(self):
+        manager = self.manager()
+        form = native_form()
+        manager._native = lambda window, action: action(form)
+        with patch('desktop_widgets._set_widget_window_style') as style, patch.dict(sys.modules, {'System': SimpleNamespace(Action=lambda action: action)}):
+            manager._prepare_native('calendar', object())
+            style.side_effect = OSError('private native details')
+            form.HandleCreated.emit(form)
+        self.assertEqual(self.logs, ['Віджети: стиль вікна, OSError'] * 2)
 
 
 if __name__ == '__main__': unittest.main()

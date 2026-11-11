@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.16",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.16/SchoolManager_Setup.exe",
+  "changelog": "• Віджети Windows більше не з’являються в Alt+Tab і на панелі завдань. Ними й далі можна керувати з програми.\n• Нагадування видно вже під час створення події, а їхній час слідує за часом події.\n• Сповіщення на ПК для подій типово ввімкнені, зокрема для повторюваних подій зі спільних і прихованих календарів кількох Google-акаунтів.\n• Додано налаштування нагадувань для всіх календарів, окремого календаря, події чи одного повтору.\n• Нагадування в Telegram «Збережене» опційні й надходять без службового рядка «Нагадування №…».",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.16/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.16/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}

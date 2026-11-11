@@ -33,6 +33,7 @@ class PlannerItem(Base):
     google_enabled = Column(Integer, nullable=False, default=0)
     google_connection_id = Column(String, ForeignKey('planner_connections.id'), nullable=True)
     google_calendar_id = Column(Integer, ForeignKey('planner_calendars.id'), nullable=True)
+    reminder_preferences = Column(Text, nullable=True)
     revision = Column(Integer, nullable=False, default=1)
     created_at = Column(String, nullable=False)
     updated_at = Column(String, nullable=False)
@@ -124,5 +125,26 @@ class PlannerReminder(Base):
     attempts = Column(Integer, nullable=False, default=0)
     next_attempt_at = Column(String, nullable=True)
     error = Column(String, nullable=True)
+    generated = Column(Integer, nullable=False, default=0)
+    occurrence_key = Column(String, nullable=True)
+    occurrence_start = Column(String, nullable=True)
+    message_text = Column(Text, nullable=True)
+    message_schedule_at = Column(String, nullable=True)
+    text_version = Column(Integer, nullable=False, default=0)
     updated_at = Column(String, nullable=False)
     __table_args__ = (UniqueConstraint('item_id', 'channel', 'remind_at'),)
+
+
+class PlannerReminderSetting(Base):
+    __tablename__ = 'planner_reminder_settings'
+    scope = Column(String, primary_key=True)
+    preferences = Column(Text, nullable=False)
+
+
+class PlannerReminderOverride(Base):
+    __tablename__ = 'planner_reminder_overrides'
+    id = Column(Integer, primary_key=True)
+    item_id = Column(String, ForeignKey('planner_items.id'), nullable=False, index=True)
+    occurrence_key = Column(String, nullable=False)
+    preferences = Column(Text, nullable=False)
+    __table_args__ = (UniqueConstraint('item_id', 'occurrence_key'),)

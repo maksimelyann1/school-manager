@@ -4,7 +4,8 @@ import { api, buildApiUrl } from '../api/client'
 import { AppSelect } from './FormControls'
 import PlannerDescriptionEditor from './PlannerDescriptionEditor'
 import PlannerRecurrence from './PlannerRecurrence'
-import { plannerEditorValues, plannerGoogleDefaults } from '../utils/plannerValues'
+import PlannerReminderControls from './PlannerReminderControls'
+import { plannerEditorValues, plannerGoogleDefaults, plannerReminderDefaults, writablePlannerCalendars } from '../utils/plannerValues'
 
 export const syncLabels = { local: 'На цьому комп’ютері', synced: 'Синхронізовано', pending: 'Очікує синхронізації', error: 'Помилка синхронізації' }
 export const reminderLabels = { pending: 'Очікує', scheduled: 'Заплановано', sent: 'Відправлено', cancelled: 'Скасовано', cancel_pending: 'Скасування', error: 'Помилка', uncertain: 'Потрібна перевірка', missed: 'Пропущено', elapsed: 'Час нагадування минув' }
@@ -30,8 +31,16 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
     const [relations, setRelations] = useState(null)
     const [attachments, setAttachments] = useState(item.attachments || [])
     const [pendingFiles, setPendingFiles] = useState([])
-    const [reminder, setReminder] = useState({ channel: 'system', date: item.date || DateTime.now().setZone('Europe/Kyiv').toISODate(), time: '09:00' })
+    const [reminderSettings, setReminderSettings] = useState(null)
+    const [reminderOverride, setReminderOverride] = useState(item.reminder_preferences_inherited ? null : item.reminder_preferences || null)
+    const [reminderDirty, setReminderDirty] = useState(false)
+    const reminderDefaults = plannerReminderDefaults(form, reminderSettings)
+    const reminderValue = reminderOverride || reminderDefaults
+    const changeReminder = value => { setReminderOverride(value && { system: !!value.system, telegram: !!value.telegram, minutes_before: value.minutes_before }); setReminderDirty(true) }
     const readOnly = current.read_only || current.deleted_at
+    const selectedCalendar = google?.calendars?.find(calendar => calendar.id === form.google_calendar_id)
+    const calendarOptions = writablePlannerCalendars(google)
+    const usesGoogle = form.google_enabled || current.source === 'google' || !!guestInput.trim()
     const selectProps = { disabled: !!readOnly || busy, portalContainerRef: dialog, menuClassName: 'planner-editor-select-menu' }
     useLayoutEffect(() => {
         const el = dialog.current
@@ -74,6 +83,13 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
             setGoogle(data)
             setForm(previous => plannerGoogleDefaults(previous, item, data, syncPreference.current))
         }).catch(() => {}).finally(() => { if (!controller.signal.aborted) setGoogleLoading(false) })
+        return () => controller.abort()
+    }, [])
+    useEffect(() => {
+        const controller = new AbortController()
+        api.get('/planner/reminder-settings', { signal: controller.signal }).then(setReminderSettings).catch(err => {
+            if (err.name !== 'AbortError') setError('Не вдалося завантажити типові нагадування. Спробуйте відкрити подію ще раз.')
+        })
         return () => controller.abort()
     }, [])
     const change = (name, value) => {
@@ -154,9 +170,11 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
     const save = (event) => {
         event.preventDefault()
         if (busy || (!current.id && form.date && googleLoading)) return
-        const values = plannerEditorValues(form, current, guestValues())
-        if (form.kind === 'event' && guestInput.trim()) values.google_enabled = true
+        const syncForm = form.kind === 'event' && guestInput.trim() ? { ...form, google_enabled: true } : form
+        const values = plannerEditorValues(plannerGoogleDefaults(syncForm, current, google, syncPreference.current), current, guestValues())
+        if (reminderDirty) values.reminder_preferences = reminderOverride
         run(async () => {
+            if (current.read_only) return api.put(`/tasks/${current.id}/reminder-preferences`, { revision: current.revision, reminder_preferences: reminderOverride })
             const saved = current.id ? await api.patch(`/tasks/${current.id}`, { ...values, revision: current.revision }) : await api.post('/tasks', { ...values, request_id: requestId })
             setCurrent(saved)
             try {
@@ -195,6 +213,9 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
                         {form.kind === 'event' && form.date && <PlannerRecurrence form={form} onChange={value => change('recurrence', value)} selectProps={selectProps} />}
                     </div>
                 </div>
+            </fieldset>
+            {!current.deleted_at && (form.date || form.kind === 'event') && <PlannerReminderControls form={form} value={reminderValue} allDayTime={reminderDefaults.all_day_time} inherited={!reminderOverride} disabled={busy || !reminderSettings || current.status === 'done' || current.status === 'cancelled'} onChange={changeReminder} onReset={() => changeReminder(null)} selectProps={{ portalContainerRef: dialog, menuClassName: 'planner-editor-select-menu' }} />}
+            <fieldset className="planner-quick-fields planner-event-details" disabled={!!readOnly || busy}>
                 {form.kind === 'event' && <>
                     <div className="planner-quick-detail-row planner-guests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><circle cx="9" cy="7" r="3" /><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 4a3 3 0 0 1 0 6M18 14a5 5 0 0 1 3 4v2" /></svg><div className="planner-detail-content">
                         <div className="planner-guest-input"><input aria-label="Гості — email" placeholder="Додайте гостей за email" value={guestInput} onChange={event => setGuestInput(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); addGuests() } }} /><button type="button" aria-label="Додати гостей" disabled={!guestInput.trim()} onClick={addGuests}>+</button></div>
@@ -216,10 +237,18 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
                     {pendingFiles.map((file, index) => <div className="planner-attachment" key={`${file.name}-${index}`}><span>{file.name}</span><small>Після збереження</small><button type="button" aria-label={`Прибрати ${file.name}`} disabled={busy} onClick={() => setPendingFiles(previous => previous.filter((_, position) => position !== index))}>×</button></div>)}
                 </div>}
             </div>
-            <div className="planner-editor-calendar"><label className="planner-check"><input type="checkbox" disabled={!form.date || !!readOnly || busy || current.source === 'google' || !!form.attendees?.length || !!guestInput.trim() || form.meet_requested} checked={!!form.google_enabled || !!guestInput.trim()} onChange={event => change('google_enabled', event.target.checked)} />{form.google_enabled || guestInput.trim() ? 'Google Календар' : 'На цьому комп’ютері'}</label><small>{form.google_enabled || guestInput.trim() ? google?.connection ? google.connection.email : 'Підключіть Google у задачнику' : 'Увімкніть, щоб синхронізувати з Google'}</small>{form.google_enabled && <div className="planner-select-field"><span>Календар</span><AppSelect {...selectProps} disabled={!!readOnly || busy || current.source === 'google' || current.sync_state === 'synced'} ariaLabel="Календар Google" value={form.google_calendar_id || google?.calendars?.find(calendar => calendar.managed)?.id || ''} onChange={value => change('google_calendar_id', value ? Number(value) : null)} options={(google?.calendars || []).filter(calendar => calendar.visible && calendar.writable).map(calendar => ({ value: calendar.id, label: calendar.name }))} /></div>}{(form.attendees?.length > 0 || guestInput.trim()) && <small>Після синхронізації Google надішле гостям запрошення та зміни події.</small>}{current.id && form.recurrence?.length > 0 && <small>Редагування та видалення застосовуються до всієї серії.</small>}</div>
-            {expanded && current.id && <section className="planner-reminders"><h3>Нагадування</h3><p>Системні сповіщення працюють, поки застосунок запущений.</p>
-                {(current.reminders || []).filter(r => r.state !== 'cancelled').map(r => <div className="planner-reminder" key={r.id}><span>{r.channel === 'system' ? 'На комп’ютері' : 'Telegram · Збережене'} · {DateTime.fromISO(r.remind_at).setZone(form.timezone).toFormat('dd.LL HH:mm')}<small>{reminderLabels[r.state] || r.state}{r.error ? ` · ${r.error}` : ''}</small></span>{!['sent', 'missed'].includes(r.state) && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => run(() => api.delete(`/tasks/${current.id}/reminders/${r.id}`))}>Скасувати</button>}</div>)}
-                {!current.deleted_at && current.status === 'open' && <><div className="planner-fields"><div className="planner-select-field"><span>Куди</span><AppSelect disabled={busy} portalContainerRef={dialog} menuClassName="planner-editor-select-menu" ariaLabel="Куди надіслати нагадування" value={reminder.channel} onChange={value => setReminder(previous => ({ ...previous, channel: value }))} options={[{ value: 'system', label: 'На комп’ютері' }, { value: 'telegram', label: 'Telegram · Збережене' }]} /></div><label>Дата<input type="date" value={reminder.date} onChange={e => setReminder({ ...reminder, date: e.target.value })} /></label><label>Час<input type="time" value={reminder.time} onChange={e => setReminder({ ...reminder, time: e.target.value })} /></label></div><button className="btn btn-secondary" type="button" disabled={busy || !reminder.date || !reminder.time} onClick={() => run(() => api.post(`/tasks/${current.id}/reminders`, { ...reminder, fold: form.fold, revision: current.revision }))}>Додати нагадування</button></>}
+            <div className="planner-editor-calendar">
+                <label className="planner-check"><input type="checkbox" disabled={!form.date || !!readOnly || busy || current.source === 'google' || !!form.attendees?.length || !!guestInput.trim() || form.meet_requested} checked={usesGoogle} onChange={event => change('google_enabled', event.target.checked)} />{usesGoogle ? 'Google Календар' : 'На цьому комп’ютері'}</label>
+                <small>{usesGoogle ? selectedCalendar?.account_email || google?.connection?.email || 'Підключіть Google у задачнику' : 'Увімкніть, щоб синхронізувати з Google'}</small>
+                {current.source === 'google' && selectedCalendar && <small>{selectedCalendar.name}</small>}
+                {form.google_enabled && current.source !== 'google' && <div className="planner-select-field">
+                    <span>Календар</span><AppSelect {...selectProps} disabled={!!readOnly || busy || current.sync_state === 'synced'} ariaLabel="Календар Google" value={form.google_calendar_id || ''} onChange={value => change('google_calendar_id', value ? Number(value) : null)} options={calendarOptions.map(calendar => ({ value: calendar.id, label: `${calendar.name}${calendar.account_email ? ` · ${calendar.account_email}` : ''}` }))} />
+                </div>}
+                {(form.attendees?.length > 0 || guestInput.trim()) && <small>Після синхронізації Google надішле гостям запрошення та зміни події.</small>}
+                {current.id && form.recurrence?.length > 0 && <small>Редагування та видалення застосовуються до всієї серії.</small>}
+            </div>
+            {expanded && current.id && <section className="planner-reminders"><h3>Історія нагадувань</h3>
+                {(current.reminders || []).filter(r => r.state !== 'cancelled').map(r => <div className="planner-reminder" key={r.id}><span>{r.channel === 'system' ? 'На комп’ютері' : 'Telegram — Збережене'} · {DateTime.fromISO(r.remind_at).setZone(form.timezone).toFormat('dd.LL HH:mm')}<small>{reminderLabels[r.state] || r.state}{r.error ? ` · ${r.error}` : ''}</small></span>{!r.generated && !['sent', 'missed'].includes(r.state) && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => run(() => api.delete(`/tasks/${current.id}/reminders/${r.id}`))}>Скасувати</button>}</div>)}
             </section>}
             </div>
             <footer>
@@ -227,6 +256,7 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
                 {expanded && current.id && !readOnly && <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => run(() => api.delete(`/tasks/${current.id}?revision=${current.revision}`), true)}>До кошика</button>}
                 {expanded && current.deleted_at && !current.read_only && <button className="btn btn-primary" type="button" disabled={busy} onClick={() => run(() => api.post(`/tasks/${current.id}/restore`, { revision: current.revision }), true)}>Відновити</button>}
                 {!readOnly && <button className="btn btn-primary" disabled={busy || (!current.id && !!form.date && googleLoading)} type="submit">{busy ? 'Збереження…' : 'Зберегти'}</button>}
+                {current.read_only && !current.deleted_at && <button className="btn btn-primary" disabled={busy || !reminderDirty} type="submit">{busy ? 'Збереження…' : 'Зберегти нагадування'}</button>}
             </footer>
         </form>
     </dialog>

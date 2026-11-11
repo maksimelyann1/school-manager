@@ -11,6 +11,7 @@ import { DateTime } from 'luxon'
 import { api } from '../api/client'
 import PlannerEditor, { syncLabels } from '../components/PlannerEditor'
 import PlannerGoogle from '../components/PlannerGoogle'
+import PlannerReminderSettings from '../components/PlannerReminderSettings'
 import RefreshButton from '../components/RefreshButton'
 import PlannerEventMenu from '../components/PlannerEventMenu'
 import PlannerEventPreview from '../components/PlannerEventPreview'
@@ -59,6 +60,7 @@ export default function TaskPlanner() {
     const [source, setSource] = useState('')
     const [completed, setCompleted] = useState(false)
     const [editor, setEditor] = useState(null)
+    const [googleStatus, setGoogleStatus] = useState(null)
     const [editorAnchor, setEditorAnchor] = useState(null)
     const [contextMenu, setContextMenu] = useState(null)
     const [preview, setPreview] = useState(null)
@@ -212,7 +214,8 @@ export default function TaskPlanner() {
     </article>
     return <div className="planner">
         <header className="page-header"><div><h2>Задачник</h2><p>Уроки, підготовка та особисті справи</p></div><div className="planner-actions"><RefreshButton onClick={refreshManually} busy={manualRefreshing} /><button className="btn btn-primary" onClick={event => newItem(selectedDay, '', anchorFromElement(event.currentTarget))}>+ Створити</button></div></header>
-        <PlannerGoogle onChanged={changed} />
+        <PlannerGoogle onChanged={changed} onStatus={setGoogleStatus} />
+        <PlannerReminderSettings onChanged={changed} calendars={googleStatus?.calendars || []} />
         <div className="planner-toolbar"><div className="planner-tabs" role="group" aria-label="Розділ задачника">{[['calendar', 'Календар'], ['undated', 'Без дати'], ['overdue', 'Прострочені'], ['reminders', 'Пропущені нагадування'], ['trash', 'Кошик']].map(([key, label]) => <button key={key} className={key === bucket ? 'active' : ''} onClick={() => setBucket(key)}>{label}</button>)}</div><><input aria-label="Пошук задач" placeholder="Знайти задачу…" value={search} onChange={e => setSearch(e.target.value)} /><AppSelect menuClassName="planner-filter-menu" className="planner-filter-select" ariaLabel="Джерело задач" value={source} onChange={setSource} options={[{ value: '', label: 'Усі джерела' }, { value: 'local', label: 'Створені тут' }, { value: 'google', label: 'Із Google' }]} /><button type="button" className="planner-completed-toggle" role="switch" aria-checked={completed} onClick={() => setCompleted(value => !value)}><span className="planner-completed-track"><span className="planner-completed-thumb" /></span><span>Виконані</span></button></></div>
         {error && <p className="planner-error" role="alert">{error}</p>}
         {total > 500 && <p className="planner-error">Показано перші 500 записів. Уточніть пошук або період.</p>}

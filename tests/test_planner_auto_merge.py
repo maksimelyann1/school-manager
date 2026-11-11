@@ -130,7 +130,8 @@ class AutoMergeTests(PlannerFixture):
         self.db.query(PlannerSyncJob).one().state = 'conflict'
         self.calendar.managed, self.calendar.visible, self.calendar.writable = 0, 0, 1
         self.db.commit()
-        api = SimpleNamespace(request=AsyncMock(return_value=self.remote(status='cancelled')), close=AsyncMock())
+        api = SimpleNamespace(request=AsyncMock(return_value=self.remote(status='cancelled')),
+                              pages=AsyncMock(return_value=([], None)), close=AsyncMock())
         with patch.object(google, 'SessionLocal', self.sessions), patch.object(google, 'access_token', AsyncMock(return_value='fake')), patch.object(google, 'GoogleAPI', return_value=api):
             self.assertEqual(asyncio.run(google.sync_google(force=True))['state'], 'connected')
         self.db.expire_all()
