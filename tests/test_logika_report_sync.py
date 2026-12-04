@@ -1202,6 +1202,53 @@ class LogikaPaginationTests(unittest.TestCase):
                 client.get_schedule(all_pages=True)
         self.assertEqual(request.call_count, 2)
 
+    def test_discovery_retries_a_repeated_page_with_the_confirmed_total(self):
+        client = LogikaClient(access_token="fake")
+        first = {"content": [{"id": 1}, {"id": 2}], "number": 0, "last": False, "totalElements": 3}
+        complete = {"content": [{"id": n} for n in (1, 2, 3)], "number": 0, "last": True, "totalElements": 3}
+        responses = [SimpleNamespace(status_code=200, json=lambda: first) for _ in range(2)]
+        responses.append(SimpleNamespace(status_code=200, json=lambda: complete))
+        with patch.object(client, "_authorized_request", side_effect=responses) as request:
+            rows = client.get_schedule(size=2, all_pages=True)
+        self.assertEqual([row["id"] for row in rows], [1, 2, 3])
+        params = [call.kwargs["params"] for call in request.call_args_list]
+        self.assertEqual([(p["page"], p["size"]) for p in params], [(0, 2), (1, 2), (0, 3)])
+        self.assertEqual(params[-1]["sort"], ["start,asc", "id,asc"])
+
+    def test_discovery_retries_incomplete_overlap_and_handles_a_capped_retry(self):
+        client = LogikaClient(access_token="fake")
+
+        def response(ids, page, last):
+            return SimpleNamespace(status_code=200, json=lambda: {
+                "content": [{"id": n} for n in ids], "totalElements": 4, "number": page, "last": last})
+
+        pages = [response((1, 2), 0, False), response((2, 4), 1, True),
+                 response((1, 2), 0, None), response((3, 4), 1, None)]
+        with patch.object(client, "_authorized_request", side_effect=pages) as request:
+            rows = client.get_schedule(size=2, all_pages=True)
+        self.assertEqual([row["id"] for row in rows], [1, 2, 3, 4])
+        self.assertEqual([call.kwargs["params"]["page"] for call in request.call_args_list], [0, 1, 0, 1])
+
+    def test_discovery_does_not_accept_an_incomplete_retry_even_if_it_says_last(self):
+        client = LogikaClient(access_token="fake")
+        first = {"content": [{"id": 1}], "last": False, "totalElements": 3}
+        empty = {"content": [], "last": False, "totalElements": 3}
+        incomplete = {"content": [{"id": 1}], "last": True, "totalElements": 3}
+        pages = [SimpleNamespace(status_code=200, json=lambda data=data: data)
+                 for data in (first, empty, incomplete)]
+        with patch.object(client, "_authorized_request", side_effect=pages) as request:
+            with self.assertRaisesRegex(ValueError, "неповний розклад"):
+                client.get_schedule(size=1, all_pages=True)
+        self.assertEqual(request.call_count, 3)
+
+    def test_discovery_does_not_assume_overlap_is_complete_without_total(self):
+        client = LogikaClient(access_token="fake")
+        pages = [SimpleNamespace(status_code=200, json=lambda: {"content": [{"id": 1}, {"id": 2}], "last": False}),
+                 SimpleNamespace(status_code=200, json=lambda: {"content": [{"id": 2}, {"id": 4}], "last": True})]
+        with patch.object(client, "_authorized_request", side_effect=pages):
+            with self.assertRaisesRegex(ValueError, "повторює сторінку"):
+                client.get_schedule(size=2, all_pages=True)
+
     def test_discovery_later_page_failure_does_not_return_partial_results(self):
         client = LogikaClient(access_token="fake")
         responses = [SimpleNamespace(status_code=200, json=lambda: {"content": [{"id": 1}], "last": False}),

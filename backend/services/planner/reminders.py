@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import json
 import secrets
 from sqlalchemy import and_, case, or_
 
@@ -10,13 +11,15 @@ from database import SessionLocal
 from logger import log_event
 from pyrogram_client import pyrogram_manager
 from system_notifications import show_system_notification
-from task_models import PlannerItem, PlannerReminder, PlannerReminderOverride
+from task_models import PlannerItem, PlannerReminder, PlannerReminderOverride, PlannerReminderSetting
 from telegram_send_queue import telegram_send_queue
 from services.planner.items import utc_now, serialize, zone
-from services.planner.reminder_policy import revoke_inherited_telegram_reminders, telegram_opted_in
+from services.planner.reminder_policy import decoded, revoke_inherited_telegram_reminders, telegram_opted_in
 
 reminder_lock = asyncio.Lock()
 telegram_reminder_lock = asyncio.Lock()
+TELEGRAM_COOLDOWN_SCOPE = 'runtime:telegram_reminders'
+TELEGRAM_COOLDOWN_MESSAGE = 'Telegram тимчасово обмежив запити. Повторимо після паузи'
 
 
 def reminder_text(item, reminder):
@@ -63,7 +66,7 @@ async def process_telegram(db, item, reminder, now):
     if not pyrogram_manager.is_connected or not pyrogram_manager.client:
         return
     client = pyrogram_manager.client
-    me = await client.get_me()
+    me = getattr(client, 'me', None) or await client.get_me()
     if reminder.account_id and reminder.account_id != str(me.id):
         reminder.error = 'Нагадування належить іншому Telegram-акаунту. Підключіть його для зміни'
         reminder.next_attempt_at = (now + timedelta(minutes=5)).isoformat()
@@ -80,7 +83,7 @@ async def process_telegram(db, item, reminder, now):
             db.commit()
             return
     reminder.account_id = str(me.id)
-    peer = await client.resolve_peer(me.id)
+    peer = raw.types.InputPeerSelf()
     target = datetime.fromisoformat(reminder.remind_at)
     text = reminder_text(item, reminder)
     if reminder.state in {'uncertain', 'cancel_pending'} or reminder.scheduled_message_id:
@@ -162,8 +165,8 @@ async def process_telegram(db, item, reminder, now):
         except MessageNotModified:
             return {'ok': True, 'message_id': reminder.scheduled_message_id}
         except FloodWait as err:
-            return {'ok': False, 'definite': True, 'temporary': True, 'delay': max(60, err.value),
-                    'description': 'Telegram обмежив частоту. Повторимо пізніше'}
+            return {'ok': False, 'definite': True, 'temporary': True, 'flood_wait': max(1, err.value),
+                    'description': TELEGRAM_COOLDOWN_MESSAGE}
         except ScheduleTooMuch:
             return {'ok': False, 'definite': True, 'temporary': True, 'delay': 900,
                     'description': 'Черга відкладених повідомлень Telegram заповнена. Повторимо пізніше'}
@@ -200,6 +203,8 @@ async def process_telegram(db, item, reminder, now):
         reminder.error = result['description']
         if reminder.state != 'cancel_pending' and result.get('definite'):
             reminder.state = 'error' if reminder.attempts >= 5 and not result.get('temporary') else 'pending'
+        if 'flood_wait' in result:
+            return result['flood_wait']  # The worker saves the reminder and cooldown together.
         reminder.next_attempt_at = (now + timedelta(seconds=result.get('delay', min(3600, 60 * 2 ** min(reminder.attempts, 5))))).isoformat()
     reminder.updated_at = utc_now()
     db.commit()
@@ -223,6 +228,30 @@ def ready_reminders(db, channel, now):
         PlannerReminder.channel == channel,
         or_(PlannerReminder.next_attempt_at.is_(None), PlannerReminder.next_attempt_at <= now.isoformat()),
     )
+
+
+def telegram_cooldown_active(db, scopes, now):
+    for scope in scopes:
+        setting = db.get(PlannerReminderSetting, scope)
+        until = decoded(setting.preferences, {}).get('until') if setting else None
+        if isinstance(until, str) and until > now.isoformat():
+            return True
+    return False
+
+
+def pause_telegram_reminders(db, scope, reminder, seconds):
+    retry_at = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+    setting = db.get(PlannerReminderSetting, scope)
+    if setting is None:
+        setting = PlannerReminderSetting(scope=scope)
+        db.add(setting)
+    setting.preferences = json.dumps({'until': retry_at})
+    if reminder is not None:
+        reminder.error = TELEGRAM_COOLDOWN_MESSAGE
+        reminder.next_attempt_at = retry_at
+        reminder.updated_at = utc_now()
+    db.commit()
+    log_event('WARNING', 'Planner', f'Telegram призупинив обробку нагадувань на {seconds} с')
 
 
 async def process_system_reminders():
@@ -278,6 +307,10 @@ async def process_telegram_reminders():
     if telegram_reminder_lock.locked() or not pyrogram_manager.is_connected or not pyrogram_manager.client:
         return
     async with telegram_reminder_lock:
+        client = pyrogram_manager.client
+        account_id = getattr(getattr(client, 'me', None), 'id', None)
+        scope = f'{TELEGRAM_COOLDOWN_SCOPE}:{account_id}' if account_id else TELEGRAM_COOLDOWN_SCOPE
+        scopes = (TELEGRAM_COOLDOWN_SCOPE, scope) if account_id else (scope,)
         with SessionLocal() as db:
             now = datetime.now(timezone.utc)
             # Run before selecting sends, even if the independent PC job has not run yet.
@@ -286,21 +319,34 @@ async def process_telegram_reminders():
             # An independent worker keeps slow network requests away from desktop alerts.
             db.query(PlannerReminder).filter_by(channel='telegram', state='scheduled', text_version=0).update({'state': 'pending'})
             db.commit()
+            if telegram_cooldown_active(db, scopes, now):
+                return
             rows = ready_reminders(db, 'telegram', now).filter(or_(
                 PlannerReminder.state.in_(['pending', 'uncertain', 'cancel_pending']),
                 and_(PlannerReminder.state == 'scheduled', PlannerReminder.remind_at <= now.isoformat()),
             )).order_by(case((PlannerReminder.state == 'cancel_pending', 0), else_=1),
                         PlannerReminder.remind_at).limit(40).with_entities(PlannerReminder.id).all()
             for (reminder_id,) in rows:
+                if pyrogram_manager.client is not client:
+                    break
                 try:
                     reminder = db.get(PlannerReminder, reminder_id, populate_existing=True)
                     if not reminder or reminder.state not in {'pending', 'scheduled', 'uncertain', 'cancel_pending'}:
                         continue
                     item = db.get(PlannerItem, reminder.item_id)
-                    if item:
-                        await process_telegram(db, item, reminder, now)
+                    if not item:
+                        continue
+                    delay = await process_telegram(db, item, reminder, now)
+                except FloodWait as error:
+                    db.rollback()
+                    reminder = db.get(PlannerReminder, reminder_id)
+                    delay = max(1, error.value)
                 except Exception as error:
                     defer_after_error(db, reminder_id, now, error)
+                    continue
+                if delay is not None:
+                    pause_telegram_reminders(db, scope, reminder, delay)
+                    break
 
 
 async def process_reminders():

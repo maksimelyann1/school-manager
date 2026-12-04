@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+from pyrogram.errors import FloodWait
 from test_task_planner import PlannerFixture
 from routers import planner_reminders
 from services.planner import google_sync, reminders
@@ -229,7 +230,7 @@ class ReminderPolicyTests(PlannerFixture):
         with (patch.object(reminders, 'SessionLocal', self.sessions),
               patch.object(reminders, 'datetime', wraps=datetime) as clock,
               patch.object(reminders, 'show_system_notification', return_value=True) as show,
-              patch.object(reminders, 'process_telegram', AsyncMock()) as telegram,
+              patch.object(reminders, 'process_telegram', AsyncMock(return_value=None)) as telegram,
               patch.object(reminders, 'pyrogram_manager', SimpleNamespace(is_connected=True, client=object()))):
             clock.now.return_value = now
             asyncio.run(reminders.process_reminders())
@@ -294,6 +295,75 @@ class CleanTelegramReminderTests(PlannerFixture):
         self.process()
         self.assertEqual(self.telegram.invoke.call_count, 1)
         self.assertEqual(self.reminder.state, 'uncertain')
+
+    def test_scheduled_history_flood_wait_pauses_all_telegram_reminders_until_deadline(self):
+        self.reminder.state, self.reminder.generated = 'cancel_pending', 1
+        self.reminder.account_id, self.reminder.scheduled_message_id = '123', 70
+        manual = PlannerReminder(item_id=self.item.id, channel='telegram', state='uncertain',
+            account_id='123', remind_at='2030-01-03T10:00:00+00:00', updated_at=utc_now())
+        self.db.add(manual)
+        self.db.commit()
+        self.telegram.me = SimpleNamespace(id=123)
+        self.telegram.invoke.side_effect = FloodWait(720)
+
+        with (patch.object(reminders, 'SessionLocal', self.sessions),
+              patch.object(reminders, 'datetime', wraps=datetime) as clock,
+              patch.object(reminders, 'log_event') as log,
+              patch.object(reminders, 'pyrogram_manager', SimpleNamespace(is_connected=True, client=self.telegram)) as manager):
+            clock.now.return_value = self.now
+            asyncio.run(reminders.process_telegram_reminders())
+            self.telegram.invoke.assert_awaited_once()
+            self.telegram.get_me.assert_not_awaited()
+            self.assertIsInstance(self.telegram.invoke.call_args.args[0].peer, reminders.raw.types.InputPeerSelf)
+            log.assert_called_once()
+            self.db.refresh(self.reminder)
+            self.db.refresh(manual)
+            deadline = self.now + timedelta(seconds=720)
+            self.assertEqual((self.reminder.state, self.reminder.attempts, self.reminder.next_attempt_at),
+                             ('cancel_pending', 0, deadline.isoformat()))
+            self.assertIsNone(manual.next_attempt_at)
+
+            # A new client for the same account still observes the persisted pause.
+            restarted = SimpleNamespace(me=self.telegram.me, invoke=AsyncMock(return_value=SimpleNamespace(messages=[])))
+            manager.client = restarted
+            clock.now.return_value = deadline - timedelta(seconds=1)
+            asyncio.run(reminders.process_telegram_reminders())
+            restarted.invoke.assert_not_awaited()
+
+            clock.now.return_value = deadline
+            asyncio.run(reminders.process_telegram_reminders())
+            self.assertEqual(restarted.invoke.await_count, 2)
+        self.db.refresh(self.reminder)
+        self.db.refresh(manual)
+        self.assertEqual((self.reminder.state, manual.state), ('cancelled', 'uncertain'))
+
+    def test_send_flood_wait_preserves_pending_reminder_and_stops_batch(self):
+        manual = PlannerReminder(item_id=self.item.id, channel='telegram',
+            remind_at='2030-01-03T10:00:00+00:00', updated_at=utc_now())
+        self.db.add(manual)
+        self.db.commit()
+        self.telegram.me = SimpleNamespace(id=123)
+        self.telegram.invoke.side_effect = FloodWait(480)
+
+        async def queued(label, action, **kwargs):
+            return await action()
+
+        with (patch.object(reminders, 'SessionLocal', self.sessions),
+              patch.object(reminders, 'datetime', wraps=datetime) as clock,
+              patch.object(reminders, 'log_event'),
+              patch.object(reminders, 'pyrogram_manager', SimpleNamespace(is_connected=True, client=self.telegram)),
+              patch.object(reminders.telegram_send_queue, 'run', side_effect=queued)):
+            clock.now.return_value = self.now
+            asyncio.run(reminders.process_telegram_reminders())
+        self.telegram.invoke.assert_awaited_once()
+        request = self.telegram.invoke.call_args.args[0]
+        self.assertEqual(type(request).__name__, 'SendMessage')
+        self.db.refresh(self.reminder)
+        self.db.refresh(manual)
+        self.assertEqual((self.reminder.state, self.reminder.attempts), ('pending', 0))
+        self.assertEqual(self.reminder.random_id, str(request.random_id))
+        self.assertEqual(self.reminder.next_attempt_at, (self.now + timedelta(seconds=480)).isoformat())
+        self.assertIsNone(manual.random_id)
 
     def test_first_telegram_tick_cleans_only_inherited_rows(self):
         self.reminder.generated, self.reminder.state = 1, 'scheduled'

@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.18",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.18/SchoolManager_Setup.exe",
+  "changelog": "• Поліпшено завантаження розкладу Logika: якщо сторінки повторюються або розклад неповний, програма робить одну повторну спробу з початку й приймає результат лише після перевірки повноти.\n• Після обмеження FloodWait черга Telegram-нагадувань чекає вказаний Telegram час. Пауза зберігається після перезапуску, а явно створені нагадування залишаються в черзі.",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.18/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.18/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}

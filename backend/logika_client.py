@@ -91,6 +91,12 @@ class LogikaSessionExpired(LogikaAuthError):
         super().__init__(LOGIKA_RECONNECT_MESSAGE)
 
 
+class _IncompleteSchedule(ValueError):
+    def __init__(self, message: str, total: Optional[int]):
+        super().__init__(f"{message}; не вдалося завантажити всі заняття")
+        self.total = total
+
+
 class LogikaClient:
     def __init__(
         self,
@@ -325,28 +331,69 @@ class LogikaClient:
             params["type"] = content_types
         if teacher_id:
             params["currentEmployeeId"] = teacher_id
-        lessons = []
-        seen_ids = set()
+        if not all_pages:
+            return self._read_teacher_schedule_page(params)["content"]
+        try:
+            return self._collect_teacher_schedule(params)
+        except _IncompleteSchedule as error:
+            if page != 0 or error.total is None:
+                raise
+            # Retry from the beginning with stable ordering and fewer page boundaries.
+            # The server can cap size; the retry must still account for every lesson.
+            retry = {**params, "size": max(size, min(error.total, 1000)),
+                     "sort": ["start,asc", "id,asc"]}
+            return self._collect_teacher_schedule(retry, expected_total=error.total)
+
+    def _read_teacher_schedule_page(self, params):
+        resp = self._authorized_request("GET", f"{LOGIKA_API_URL}/schedule", params=params)
+        if resp.status_code != 200:
+            raise Exception(f"Не вдалося отримати розклад: HTTP {resp.status_code} {resp.text[:200]}")
+        data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("content"), list):
+            raise ValueError("Logika повернула некоректну сторінку розкладу")
+        return data
+
+    def _collect_teacher_schedule(self, params, expected_total=None):
+        first_page = params["page"]
+        page = first_page
+        lessons = {}
         while True:
-            resp = self._authorized_request("GET", f"{LOGIKA_API_URL}/schedule", params=dict(params))
-            if resp.status_code != 200:
-                raise Exception(f"Не вдалося отримати розклад: HTTP {resp.status_code} {resp.text[:200]}")
-            data = resp.json()
-            items = data.get("content", [])
-            ids = {item.get("id") for item in items if item.get("id") is not None}
-            if lessons and items and (not ids or ids.issubset(seen_ids)):
-                raise Exception("Logika повторює сторінку розкладу; не вдалося завантажити всі заняття")
-            seen_ids.update(ids)
-            lessons.extend(items)
-            if not all_pages or not items or data.get("last") is True:
-                break
+            data = self._read_teacher_schedule_page({**params, "page": page})
+            items = data["content"]
+            total = data.get("totalElements")
+            if type(total) is int and total >= 0 and first_page == 0:
+                if expected_total is None:
+                    expected_total = total
+                elif total != expected_total:
+                    raise _IncompleteSchedule("Кількість занять у розкладі Logika змінилася", total)
+            number = data.get("number")
+            if type(number) is int and number != page:
+                raise _IncompleteSchedule("Logika повторює сторінку розкладу", expected_total)
+
+            previous_count = len(lessons)
+            for item in items:
+                identity = item.get("id") if isinstance(item, dict) else None
+                if type(identity) not in (str, int) or not str(identity).strip():
+                    raise _IncompleteSchedule("Logika повернула заняття без ідентифікатора", expected_total)
+                lessons.setdefault(str(identity), item)
+            added = len(lessons) - previous_count
+            if items and (not added or (added < len(items) and expected_total is None)):
+                raise _IncompleteSchedule("Logika повторює сторінку розкладу", expected_total)
+
             total_pages = data.get("totalPages")
-            if isinstance(total_pages, int) and params["page"] + 1 >= total_pages:
-                break
-            if data.get("last") is not False and total_pages is None and len(items) < size:
-                break
-            params["page"] += 1
-        return lessons
+            last = data.get("last")
+            has_page_count = type(total_pages) is int
+            more_pages = has_page_count and page + 1 < total_pages
+            if (not items and (last is False or more_pages)) or (last is True and more_pages):
+                raise _IncompleteSchedule("Logika пропустила сторінку розкладу", expected_total)
+            implicit_end = (len(lessons) == expected_total if expected_total is not None
+                            else len(items) < params["size"])
+            if (not items or last is True or (has_page_count and not more_pages)
+                    or (last is not False and not has_page_count and implicit_end)):
+                if expected_total is not None and len(lessons) != expected_total:
+                    raise _IncompleteSchedule("Logika повернула неповний розклад", expected_total)
+                return list(lessons.values())
+            page += 1
 
     def get_group_schedule(self, group_id: int) -> List[Dict[str, Any]]:
         """Отримує повний розклад усіх уроків для конкретної групи."""
