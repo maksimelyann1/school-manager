@@ -1,8 +1,16 @@
 """Persistent widget placement independent of Windows and GUI threads."""
 from copy import deepcopy
 
-KINDS = {'calendar': 'Календар', 'agenda': 'Мої справи', 'lessons': 'Найближчі уроки'}
+KINDS = {'calendar': 'Календар', 'agenda': 'Мої справи', 'lessons': 'Найближчі уроки', 'reports': 'Звіти батькам'}
 SIZES = {'compact': (340, 430), 'regular': (380, 520), 'large': (440, 620)}
+
+
+def find_display(displays, display_id):
+    if not isinstance(display_id, str):
+        return None
+    matching_id = display_id.casefold()
+    return (next((display for display in displays if display['id'].casefold() == matching_id), None)
+            or next((display for display in displays if display.get('device', '').casefold() == matching_id), None))
 
 
 def choose_display(bounds, displays):
@@ -21,9 +29,17 @@ def remember_position(bounds, displays):
             'v': max(0, min(1, (bounds['y'] - area['y']) / max(1, area['height'] - bounds['height'])))}
 
 
+def remember_resized_position(widget, bounds, displays):
+    position = remember_position(bounds, displays)
+    preferred = widget.get('position')
+    if preferred and find_display(displays, preferred['display_id']) is None:
+        return {**preferred, 'width': position['width'], 'height': position['height']}
+    return position
+
+
 def resolve_position(widget, displays, index=0):
     preferred = widget.get('position') or {}
-    display = next((d for d in displays if d['id'] == preferred.get('display_id')), None)
+    display = find_display(displays, preferred.get('display_id'))
     display = display or next((d for d in displays if d.get('primary')), displays[0])
     area = display['work']
     scale = display.get('scale', 1)

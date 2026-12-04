@@ -14,10 +14,37 @@ const itemOnDay = (item, date) => {
     return start && start <= date && end >= date
 }
 
+function ReportsContent({ rows, summary, loading, openReport }) {
+    return <>
+        <div className="widget-report-summary">
+            <strong>Потребують звіту{summary && ` · ${summary.count}`}</strong>
+            {summary && <small>Автовідправка {summary.auto_enabled ? 'увімкнена' : 'вимкнена'}</small>}
+        </div>
+        <div className="widget-items" aria-busy={loading}>
+            {rows.map(item => {
+                const action = item.delivery_status === 'sending' ? 'Триває відправка' :
+                    item.delivery_status ? 'Перевірити доставку' :
+                    item.manual_required ? 'Потрібне ручне рішення' :
+                    !item.mapping_ready ? 'Не вибрано Telegram-чат' : 'Очікує відправки'
+                return <div className="widget-item" key={`${item.id}:${item.date}`}>
+                    <button className="widget-item-body" onClick={() => openReport(item)}>
+                        <strong>{item.title}</strong>
+                        <small>{DateTime.fromISO(item.date).toFormat('dd.LL.yyyy')} · {item.end_time}</small>
+                        <small className="widget-report-action">{action}</small>
+                    </button>
+                </div>
+            })}
+            {!rows.length && <p className="widget-empty">{loading ? 'Завантаження…' : summary && 'Немає уроків, що потребують звіту'}</p>}
+            {summary?.count > rows.length && <p className="widget-empty">Повний список є в розділі «Звіти батькам».</p>}
+        </div>
+    </>
+}
+
 export default function WidgetSurface() {
     const id = new URLSearchParams(location.search).get('id')
     const [widget, setWidget] = useState(null)
     const [items, setItems] = useState([])
+    const [reportSummary, setReportSummary] = useState(null)
     const [error, setError] = useState('')
     const [loading, setLoading] = useState(true)
     const [month, setMonth] = useState(() => now().startOf('month').toISODate())
@@ -59,7 +86,8 @@ export default function WidgetSurface() {
         const generation = ++requestGeneration.current
         try {
             const params = new URLSearchParams({ bucket: 'calendar', start: from, end: until, limit: 300, track_activity: false })
-            const result = await api.get(widget.kind === 'lessons' ? '/widgets/lessons' : `/tasks?${params}`, { signal: current.signal })
+            const path = ['lessons', 'reports'].includes(widget.kind) ? `/widgets/${widget.kind}` : `/tasks?${params}`
+            const result = await api.get(path, { signal: current.signal })
             let entries = result.items
             if (!Array.isArray(entries)) throw new Error('Некоректний список подій')
             if (widget.kind === 'agenda') {
@@ -68,6 +96,7 @@ export default function WidgetSurface() {
                 entries = [...entries, ...undated.items]
             }
             if (current.signal.aborted || !mounted.current || generation !== requestGeneration.current) return
+            if (widget.kind === 'reports') setReportSummary({ count: result.count, auto_enabled: result.auto_enabled })
             setItems(entries); setError('')
         } catch (err) {
             if (err.name !== 'AbortError' && mounted.current) setError('Не вдалося оновити дані. Попередні записи збережено.')
@@ -125,6 +154,10 @@ export default function WidgetSurface() {
         try { await desktopCall('open_widget_target', item?.date || selected, item?.id || null) }
         catch { setError('Не вдалося відкрити запис у програмі.') }
     }
+    const openReport = async item => {
+        try { await desktopCall('open_widget_report', item?.id ?? null, item?.date ?? null) }
+        catch { setError('Не вдалося відкрити звіти в програмі.') }
+    }
     const navigateMonth = offset => {
         const next = DateTime.fromISO(month).plus({ months: offset }).startOf('month')
         setMonth(next.toISODate())
@@ -152,7 +185,7 @@ export default function WidgetSurface() {
     const rows = widget?.kind === 'calendar' ? items.filter(item => itemOnDay(item, selected)) : items
     const calendars = (google?.calendars || []).filter(calendar => calendar.writable && calendar.visible)
     if (!widget) return <div className="desktop-widget widget-fallback"><p role="status">{error || 'Завантаження віджета…'}</p></div>
-    return <article className={`desktop-widget desktop-widget--${widget.kind}`}>
+    return <article className={`desktop-widget desktop-widget--${widget.kind}`} style={{ '--widget-panel-opacity': (widget.opacity ?? 100) / 100 }}>
         <header className="widget-bar">
             <div className={`widget-drag ${widget.locked ? 'is-locked' : ''}`} onPointerDown={event => { if (!widget.locked && event.button === 0) { event.preventDefault(); desktopCall('begin_widget_drag').catch(() => setError('Не вдалося перемістити віджет.')) } }}><IconGripVertical size={15} /><strong>{widgetKinds[widget.kind]}</strong></div>
             <div className="widget-buttons"><button aria-label={widget.locked ? 'Розблокувати позицію' : 'Закріпити позицію'} title={widget.locked ? 'Розблокувати позицію' : 'Закріпити на цьому екрані'} className={widget.locked ? 'is-active' : ''} onClick={() => changeSettings({ locked: !widget.locked })}>{widget.locked ? <IconLock size={16} /> : <IconLockOpen size={16} />}</button>
@@ -161,6 +194,7 @@ export default function WidgetSurface() {
         </header>
         <div className="widget-content">
             {error && <div className="widget-error" role="alert">{error}<button title="Повторити оновлення" aria-label="Повторити оновлення" onClick={load}><IconRefresh size={15} /></button></div>}
+            {widget.kind === 'reports' ? <ReportsContent rows={rows} summary={reportSummary} loading={loading} openReport={openReport} /> : <>
             {widget.kind === 'calendar' && <>
                 <div className="widget-month-nav"><button aria-label="Попередній місяць" onClick={() => navigateMonth(-1)}><IconChevronLeft size={18} /></button><button className="widget-month-title" title="Поточний місяць" onClick={() => { setMonth(now().startOf('month').toISODate()); setSelected(day()) }}>{DateTime.fromISO(month).setLocale('uk').toFormat('LLLL yyyy')}</button><button aria-label="Наступний місяць" onClick={() => navigateMonth(1)}><IconChevronRight size={18} /></button></div>
                 <div className="widget-month" role="group" aria-label="Дати календаря">{labels.map(label => <span className="widget-weekday" key={label}>{label}</span>)}
@@ -172,8 +206,9 @@ export default function WidgetSurface() {
                 {rows.map(item => <div className="widget-item" key={item.occurrence_id || item.id}>{item.kind === 'task' && !item.read_only && <input type="checkbox" aria-label={`Виконано: ${item.title}`} disabled={saving} checked={false} onChange={() => complete(item)} />}<button className="widget-item-body" onClick={() => widget.kind === 'lessons' ? desktopCall('open_widget_lesson', item.id).catch(() => setError('Не вдалося відкрити урок.')) : open(item)}><strong>{item.title}</strong><small>{item.start && !item.all_day ? DateTime.fromISO(item.start).setZone(TZ).toFormat('dd.LL · HH:mm') : item.date ? `${DateTime.fromISO(item.date).toFormat('dd.LL')} · Увесь день` : 'Без дати'}{item.read_only ? ' · лише перегляд' : ''}{item.postponed ? ' · перенесено' : ''}</small>{item.lesson_code && <small>{item.lesson_code} · {item.lesson_title}</small>}</button></div>)}
                 {!rows.length && <p className="widget-empty">{loading ? 'Завантаження…' : widget.kind === 'lessons' ? 'Немає активних уроків у розкладі' : 'Поки немає справ'}</p>}
             </div>
+            </>}
         </div>
-        <footer className="widget-footer"><button onClick={() => open()}><IconExternalLink size={14} />Відкрити задачник</button><button aria-label="Оновити віджет" title="Оновити" onClick={load}><IconRefresh size={15} /></button></footer>
+        <footer className="widget-footer"><button onClick={() => widget.kind === 'reports' ? openReport() : open()}><IconExternalLink size={14} />{widget.kind === 'reports' ? 'Відкрити звіти' : 'Відкрити задачник'}</button><button aria-label="Оновити віджет" title="Оновити" onClick={load}><IconRefresh size={15} /></button></footer>
         {!widget.locked && <button className="widget-resize" aria-label="Змінити розмір віджета" title="Потягніть, щоб змінити розмір" onPointerDown={event => { event.currentTarget.setPointerCapture(event.pointerId); resizeStart.current = { x: event.screenX, y: event.screenY, width: innerWidth, height: innerHeight, pixelRatio: devicePixelRatio }; setResizeHint({ width: innerWidth, height: innerHeight }) }}><IconArrowDownRight size={14} /></button>}
         {resizeHint && <output ref={resizeOutput} className="widget-resize-hint">{resizeHint.width} × {resizeHint.height}</output>}
         {draft && <div className="widget-dialog-overlay"><form className="widget-quick-form" onSubmit={create} aria-label="Створити подію"><header><strong>{draft.savedItem ? 'Додати нагадування' : 'Нова подія'}</strong><button type="button" aria-label="Скасувати створення" disabled={saving} onClick={() => setDraft(null)}><IconX size={17} /></button></header>

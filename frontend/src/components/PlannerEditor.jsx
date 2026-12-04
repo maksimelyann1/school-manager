@@ -5,10 +5,15 @@ import { AppSelect } from './FormControls'
 import PlannerDescriptionEditor from './PlannerDescriptionEditor'
 import PlannerRecurrence from './PlannerRecurrence'
 import PlannerReminderControls from './PlannerReminderControls'
-import { plannerEditorValues, plannerGoogleDefaults, plannerReminderDefaults, writablePlannerCalendars } from '../utils/plannerValues'
+import { plannerEditorValues, plannerGoogleDefaults, plannerReminderDefaults, plannerReminderPayload, writablePlannerCalendars } from '../utils/plannerValues'
 
 export const syncLabels = { local: 'На цьому комп’ютері', synced: 'Синхронізовано', pending: 'Очікує синхронізації', error: 'Помилка синхронізації' }
 export const reminderLabels = { pending: 'Очікує', scheduled: 'Заплановано', sent: 'Відправлено', cancelled: 'Скасовано', cancel_pending: 'Скасування', error: 'Помилка', uncertain: 'Потрібна перевірка', missed: 'Пропущено', elapsed: 'Час нагадування минув' }
+
+function savedReminderOverride(item) {
+    if (item.reminder_preferences_override !== undefined) return item.reminder_preferences_override
+    return item.reminder_preferences_inherited ? null : item.reminder_preferences || null
+}
 
 export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
     const dialog = useRef(null)
@@ -32,12 +37,19 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
     const [attachments, setAttachments] = useState(item.attachments || [])
     const [pendingFiles, setPendingFiles] = useState([])
     const [reminderSettings, setReminderSettings] = useState(null)
-    const [reminderOverride, setReminderOverride] = useState(item.reminder_preferences_inherited ? null : item.reminder_preferences || null)
+    const [remindersLoading, setRemindersLoading] = useState(true)
+    const [reminderOverride, setReminderOverride] = useState(() => savedReminderOverride(item))
     const [reminderDirty, setReminderDirty] = useState(false)
-    const reminderDefaults = plannerReminderDefaults(form, reminderSettings)
-    const reminderValue = reminderOverride || reminderDefaults
-    const changeReminder = value => { setReminderOverride(value && { system: !!value.system, telegram: !!value.telegram, minutes_before: value.minutes_before }); setReminderDirty(true) }
+    const syncForm = form.kind === 'event' && guestInput.trim() ? { ...form, google_enabled: true } : form
+    const saveForm = plannerGoogleDefaults(syncForm, current, google, syncPreference.current)
+    const reminderDefaults = plannerReminderDefaults(saveForm, reminderSettings, current)
+    const reminderValue = { ...reminderDefaults, ...reminderOverride }
+    const changeReminder = (value, field) => {
+        setReminderOverride(previous => value === null ? null : { ...previous, [field]: value[field] })
+        setReminderDirty(true)
+    }
     const readOnly = current.read_only || current.deleted_at
+    const saveDisabled = busy || (!current.id && ((!!form.date && googleLoading) || (form.kind === 'event' && remindersLoading)))
     const selectedCalendar = google?.calendars?.find(calendar => calendar.id === form.google_calendar_id)
     const calendarOptions = writablePlannerCalendars(google)
     const usesGoogle = form.google_enabled || current.source === 'google' || !!guestInput.trim()
@@ -89,6 +101,8 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
         const controller = new AbortController()
         api.get('/planner/reminder-settings', { signal: controller.signal }).then(setReminderSettings).catch(err => {
             if (err.name !== 'AbortError') setError('Не вдалося завантажити типові нагадування. Спробуйте відкрити подію ще раз.')
+        }).finally(() => {
+            if (!controller.signal.aborted) setRemindersLoading(false)
         })
         return () => controller.abort()
     }, [])
@@ -169,14 +183,16 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
     }
     const save = (event) => {
         event.preventDefault()
-        if (busy || (!current.id && form.date && googleLoading)) return
-        const syncForm = form.kind === 'event' && guestInput.trim() ? { ...form, google_enabled: true } : form
-        const values = plannerEditorValues(plannerGoogleDefaults(syncForm, current, google, syncPreference.current), current, guestValues())
-        if (reminderDirty) values.reminder_preferences = reminderOverride
+        if (saveDisabled || (current.read_only && !reminderDirty)) return
+        const values = plannerEditorValues(saveForm, current, guestValues())
+        const reminderPayload = plannerReminderPayload(current, reminderDefaults, reminderOverride, reminderDirty)
+        if (reminderPayload !== undefined) values.reminder_preferences = reminderPayload
         run(async () => {
             if (current.read_only) return api.put(`/tasks/${current.id}/reminder-preferences`, { revision: current.revision, reminder_preferences: reminderOverride })
             const saved = current.id ? await api.patch(`/tasks/${current.id}`, { ...values, revision: current.revision }) : await api.post('/tasks', { ...values, request_id: requestId })
             setCurrent(saved)
+            setReminderOverride(savedReminderOverride(saved))
+            setReminderDirty(false)
             try {
                 for (const file of pendingFiles) {
                     const data = new FormData()
@@ -193,7 +209,7 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
         <form onSubmit={save}>
             <header onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={stopDrag} onPointerCancel={stopDrag}><div><span className="planner-dialog__eyebrow">Задачник</span><h2 id="planner-editor-title">{current.deleted_at ? 'У кошику' : current.read_only ? 'Подія Google' : current.id ? 'Редагування' : form.kind === 'event' ? 'Нова подія' : 'Нова задача'}</h2></div><button type="button" className="planner-dialog__close" aria-label="Закрити" disabled={busy} onClick={onClose}>×</button></header>
             <div className="planner-dialog__body">
-            {error && <p className="planner-error" role="alert">{error} {error.includes('вже змінилася') && <button type="button" onClick={() => run(async () => { const fresh = await api.get(`/tasks/${current.id}`); setForm({ ...form, ...fresh }); return fresh })}>Завантажити актуальну</button>}</p>}
+            {error && <p className="planner-error" role="alert">{error} {error.includes('вже змінилася') && <button type="button" onClick={() => run(async () => { const fresh = await api.get(`/tasks/${current.id}`); setForm({ ...form, ...fresh }); setReminderOverride(savedReminderOverride(fresh)); setReminderDirty(false); return fresh })}>Завантажити актуальну</button>}</p>}
             {current.sync_error && <p className="planner-error" role="status">{current.sync_error}</p>}
             {relations?.parent && <p className="planner-relation">Підготовка до: <strong>{relations.parent.title}</strong>{relations.parent.deleted_at || relations.parent.status === 'cancelled' ? ' · подію видалено або скасовано' : ''}</p>}
             {!!relations?.preparations?.length && <div className="planner-relation">Пов’язана підготовка:{relations.preparations.map(value => <p key={value.id}>{value.status === 'done' ? '✓ ' : '□ '}{value.title} · {value.date || 'Без дати'}</p>)}</div>}
@@ -214,7 +230,7 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
                     </div>
                 </div>
             </fieldset>
-            {!current.deleted_at && (form.date || form.kind === 'event') && <PlannerReminderControls form={form} value={reminderValue} allDayTime={reminderDefaults.all_day_time} inherited={!reminderOverride} disabled={busy || !reminderSettings || current.status === 'done' || current.status === 'cancelled'} onChange={changeReminder} onReset={() => changeReminder(null)} selectProps={{ portalContainerRef: dialog, menuClassName: 'planner-editor-select-menu' }} />}
+            {!current.deleted_at && (form.date || form.kind === 'event') && <PlannerReminderControls form={form} value={reminderValue} allDayTime={reminderDefaults.all_day_time} inherited={!reminderOverride} disabled={saveDisabled || !reminderSettings || current.status === 'done' || current.status === 'cancelled'} onChange={changeReminder} onReset={() => changeReminder(null)} selectProps={{ portalContainerRef: dialog, menuClassName: 'planner-editor-select-menu' }} />}
             <fieldset className="planner-quick-fields planner-event-details" disabled={!!readOnly || busy}>
                 {form.kind === 'event' && <>
                     <div className="planner-quick-detail-row planner-guests"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><circle cx="9" cy="7" r="3" /><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 4a3 3 0 0 1 0 6M18 14a5 5 0 0 1 3 4v2" /></svg><div className="planner-detail-content">
@@ -255,7 +271,7 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
                 {current.id && <button className="planner-dialog__more" type="button" aria-expanded={expanded} disabled={busy} onClick={() => setExpanded(value => !value)}>{expanded ? 'Менше параметрів' : 'Інші параметри'}</button>}
                 {expanded && current.id && !readOnly && <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => run(() => api.delete(`/tasks/${current.id}?revision=${current.revision}`), true)}>До кошика</button>}
                 {expanded && current.deleted_at && !current.read_only && <button className="btn btn-primary" type="button" disabled={busy} onClick={() => run(() => api.post(`/tasks/${current.id}/restore`, { revision: current.revision }), true)}>Відновити</button>}
-                {!readOnly && <button className="btn btn-primary" disabled={busy || (!current.id && !!form.date && googleLoading)} type="submit">{busy ? 'Збереження…' : 'Зберегти'}</button>}
+                {!readOnly && <button className="btn btn-primary" disabled={saveDisabled} type="submit">{busy ? 'Збереження…' : 'Зберегти'}</button>}
                 {current.read_only && !current.deleted_at && <button className="btn btn-primary" disabled={busy || !reminderDirty} type="submit">{busy ? 'Збереження…' : 'Зберегти нагадування'}</button>}
             </footer>
         </form>

@@ -1656,7 +1656,7 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
         try:
             if not session.tokens["access_token"]:
                 raise LogikaSessionExpired()
-            return await asyncio.to_thread(method, *args)
+            return await session.request(db, client, method, *args)
         except LogikaSessionExpired:
             invalidate_session()
             if not is_auto or not session.reserve_background_login(db):
@@ -1678,7 +1678,7 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
             raise ReportLogikaReconnectRequired(waiting=True)
         log_event("INFO", "Logika", "Відновлено доступ до Logika для перевірки автозвіту")
         try:
-            return await asyncio.to_thread(method, *args)
+            return await session.request(db, client, method, *args)
         except LogikaSessionExpired:
             invalidate_session()
             raise ReportLogikaReconnectRequired(waiting=True) from None
@@ -1689,8 +1689,10 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
         raise
     except Exception as error:
         session.save(db, client)
+        session.note_failure(db)
         fail(f"Не вдалося перевірити завершений урок у Logika: {error}", 502)
     session.save(db, client)
+    session.note_success(db)
 
     candidates = []
     for item in items:
@@ -1751,8 +1753,10 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
             fail(f"Не вдалося перевірити відвідування в Logika: {error}", review=True)
         except Exception as error:
             session.save(db, client)
+            session.note_failure(db)
             fail(f"Не вдалося перевірити відвідування в Logika: {error}", 502)
         session.save(db, client)
+        session.note_success(db)
         log_event("INFO", "Logika", f"Заняття #{target['id']} за {schedule['lesson_date']:%d.%m.%Y}: "
                   f"записів у журналі {journal_count}, учнів для звіту {len(records)}, "
                   f"виключено відрахованих, переведених та інших неактивних учнів {excluded_count}; "

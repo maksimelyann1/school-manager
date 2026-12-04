@@ -7,6 +7,8 @@ import tempfile
 import time
 import urllib.request
 from datetime import datetime, timedelta
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -56,6 +58,46 @@ def resources():
     return json.loads(value)
 
 
+def check_monitor_positions(widget_id, window, monitors):
+    if len(monitors) < 2:
+        result['monitor_restore_skipped'] = 'Requires two Windows displays'
+        return
+
+    for monitor in monitors:
+        manager.update(widget_id, {'display_id': monitor['id']})
+        expected = resolve_position(manager._find(widget_id), monitors)
+        check('placement_' + monitor['device'], manager._bounds(window) == expected)
+    monitor = monitors[1]
+
+    def drag_to_monitor(current):
+        from System.Drawing import Point
+        location = Point(monitor['work']['x'] + 200, monitor['work']['y'] + 100)
+        manager._native(current, lambda form: setattr(form, 'Location', location))
+
+    with patch.object(manager, '_drag_native', side_effect=drag_to_monitor):
+        manager.begin_drag(widget_id)
+    check('user_drag_remembers_actual_monitor', manager._find(widget_id)['position']['display_id'] == monitor['id'])
+    manager.update(widget_id, {'locked': True})
+    expected = manager._bounds(window)
+    window.move(window.x + 80, window.y + 70)
+    deadline = time.monotonic() + 8
+    while manager._bounds(window) != expected and time.monotonic() < deadline:
+        time.sleep(.2)
+    check('locked_native_move_restored', manager._bounds(window) == expected)
+    preferred = dict(manager._find(widget_id)['position'])
+    remaining = [display for display in monitors if display['id'] != monitor['id']]
+    with patch('desktop_widgets.displays', return_value=remaining):
+        manager._native(window, lambda form: setattr(form, 'Left', monitors[0]['work']['x'] + 100))
+        manager._display_changed()
+        time.sleep(1.1)
+        fallback = resolve_position(manager._find(widget_id), remaining)
+        check('missing_monitor_native_fallback', manager._bounds(window) == fallback)
+        check('missing_monitor_keeps_preference', manager._find(widget_id)['position'] == preferred)
+    manager._display_changed()
+    time.sleep(1.1)
+    check('reconnected_monitor_native_restore', manager._bounds(window) == expected)
+
+
 def run():
     global manager
     try:
@@ -64,7 +106,7 @@ def run():
         manager.start()
         result['resource_host_only'] = resources()
         ids = {}
-        for index, kind in enumerate(('calendar', 'agenda', 'lessons')):
+        for index, kind in enumerate(('calendar', 'agenda', 'lessons', 'reports')):
             wait(host, "!!document.querySelector('.widget-choice button') && !document.querySelector('.widget-choice button').disabled")
             host.evaluate_js(f"document.querySelectorAll('.widget-choice button')[{index}].click()")
             deadline = time.monotonic() + 20
@@ -72,13 +114,15 @@ def run():
             check('create_from_widgets_tab_' + kind, len(manager.widgets) == index + 1)
             data = manager.snapshot()
             widget_id = data['widgets'][-1]['id']; ids[kind] = widget_id
+            while widget_id not in manager.windows and time.monotonic() < deadline:
+                time.sleep(.05)
             window = manager.windows[widget_id]
             window.events.loaded.wait(30)
             wait(window, f"!!document.querySelector('.desktop-widget--{kind}')")
             wait(window, "!document.querySelector('[aria-busy=true]')")
         result['screen_count'] = len(displays())
         result['screens'] = [{k: d[k] for k in ('name', 'scale', 'work')} for d in displays()]
-        check('three_live_widget_windows', len(manager.windows) == 3)
+        check('four_live_widget_windows', len(manager.windows) == 4)
         window = manager.windows[ids['calendar']]
         native = {}
         manager._native(window, lambda form: native.update(border=int(form.FormBorderStyle), taskbar=bool(form.ShowInTaskbar), opacity=float(form.Opacity)))
@@ -106,59 +150,32 @@ def run():
         manager.update(ids['calendar'], {'size': 'regular'})
         manager.update(ids['calendar'], {'opacity': 70, 'on_top': True})
         manager._native(window, lambda form: native.update(opacity=float(form.Opacity), top=bool(form.TopMost)))
-        check('native_opacity_and_topmost', abs(native['opacity'] - .7) < .01 and native['top'])
-        import ctypes
-        from ctypes import wintypes
-        user = ctypes.WinDLL('user32')
-        cursor = wintypes.POINT(); user.GetCursorPos(ctypes.byref(cursor))
+        check('native_content_opaque_and_topmost', native['opacity'] == 1 and native['top'])
+        check('panel_alpha_only', wait(window, """(() => {
+            const panel = getComputedStyle(document.querySelector('.desktop-widget'));
+            return panel.backgroundColor === 'rgba(17, 24, 39, 0.7)' && panel.borderTopColor === 'rgba(71, 85, 105, 0.7)'
+                && panel.opacity === '1' && getComputedStyle(document.querySelector('.widget-bar')).opacity === '1';
+        })()"""))
         original = manager._bounds(window)
-        pointer_x, pointer_y = original['x'] + 70, original['y'] + 25
-        try:
-            user.SetCursorPos(pointer_x, pointer_y)
-            user.mouse_event(2, 0, 0, 0, 0)
-            time.sleep(.5)
-            for step in range(1, 7):
-                user.SetCursorPos(pointer_x - step * 12, pointer_y + step * 8)
-                time.sleep(.08)
-            user.mouse_event(4, 0, 0, 0, 0)
-            time.sleep(.6)
-            dragged = manager._bounds(window)
-            result['pointer_drag_delta'] = {'x': dragged['x'] - original['x'], 'y': dragged['y'] - original['y']}
-            check('real_pointer_drag_header', dragged['x'] != original['x'] and dragged['y'] != original['y'])
-        finally:
-            user.mouse_event(4, 0, 0, 0, 0)
-            user.SetCursorPos(cursor.x, cursor.y)
+        def move_window(current, x, y):
+            from System.Drawing import Point
+            manager._native(current, lambda form: setattr(form, 'Location', Point(x, y)))
+        with patch.object(manager, '_drag_native', side_effect=lambda current: move_window(current, original['x'] - 70, original['y'] + 45)):
+            window.evaluate_js("document.querySelector('.widget-drag').dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }))")
+            deadline = time.monotonic() + 5
+            while manager.applied[ids['calendar']]['x'] == original['x'] and time.monotonic() < deadline:
+                time.sleep(.05)
+            check('header_drag_bridge_saves_native_position', manager.applied[ids['calendar']]['x'] == original['x'] - 70)
         manager.update(ids['calendar'], {'opacity': 100, 'on_top': False})
-        for monitor in displays():
-            manager.update(ids['calendar'], {'display_id': monitor['id']})
-            saved = manager._find(ids['calendar'])
-            expected = resolve_position(saved, displays())
-            check('placement_' + monitor['device'], manager._bounds(window) == expected)
-        monitor = displays()[1]
-        manager._native(window, lambda form: (setattr(form, 'Left', monitor['work']['x'] + 200), setattr(form, 'Top', monitor['work']['y'] + 100)))
-        time.sleep(.6)
-        check('manual_move_remembers_actual_monitor', manager._find(ids['calendar'])['position']['display_id'] == monitor['id'])
-        manager.update(ids['calendar'], {'locked': True})
-        expected = manager._bounds(window)
-        window.move(window.x + 80, window.y + 70)
-        deadline = time.monotonic() + 8
-        while manager._bounds(window) != expected and time.monotonic() < deadline: time.sleep(.2)
-        check('locked_native_move_restored', manager._bounds(window) == expected)
-        from unittest.mock import patch
-        all_monitors = displays()
-        preferred = json.loads(json.dumps(manager._find(ids['calendar'])['position']))
-        with patch('desktop_widgets.displays', return_value=[all_monitors[0]]):
-            manager._display_changed()
-            time.sleep(1.1)
-            fallback = manager._bounds(window)
-            check('missing_monitor_native_fallback', fallback['x'] >= all_monitors[0]['work']['x'])
-            check('missing_monitor_keeps_preference', manager._find(ids['calendar'])['position'] == preferred)
-        manager._display_changed(); time.sleep(1.1)
-        check('reconnected_monitor_native_restore', manager._bounds(window) == expected)
+        check_monitor_positions(ids['calendar'], window, displays())
         check('windows_display_events_subscribed', manager._display_handler is not None)
+        manager.update(ids['calendar'], {'locked': True})
         check('lock_keeps_content_interactive', window.evaluate_js("!!document.querySelector('.widget-month button') && !document.querySelector('.widget-resize')"))
         manager.update(ids['calendar'], {'locked': False})
-        target = datetime.now().date() + timedelta(days=2)
+        today = datetime.now(ZoneInfo('Europe/Kyiv')).date()
+        target = today + timedelta(days=2)
+        if today.month != target.month:
+            window.evaluate_js("document.querySelector('[aria-label=\"Наступний місяць\"]').click()")
         window.evaluate_js(f"[...document.querySelectorAll('.widget-month button')].find(b => b.textContent.trim() === '{target.day}' && !b.classList.contains('outside-month')).click()")
         wait(window, "!!document.querySelector('.widget-quick-form')")
         from uuid import uuid4
@@ -173,7 +190,8 @@ def run():
         created = [item for item in data['items'] if item['title'] == title]
         check('saved_once_in_backend', len(created) == 1)
         saved = json.load(urllib.request.urlopen('http://127.0.0.1:8769/api/tasks/' + created[0]['id']))
-        check('event_reminder_created', len(saved['reminders']) == 1 and saved['reminders'][0]['channel'] == 'system')
+        manual = [reminder for reminder in saved['reminders'] if not reminder['generated']]
+        check('event_reminder_created', len(manual) == 1 and manual[0]['channel'] == 'system')
         window.evaluate_js("[...document.querySelectorAll('.widget-item-body')].find(b => b.textContent.includes(" + json.dumps(title) + ")).click()")
         deadline = time.monotonic() + 5
         while not opened and time.monotonic() < deadline: time.sleep(.1)
@@ -193,10 +211,18 @@ def run():
         lessons = manager.windows[ids['lessons']]
         check('paused_group_hidden', lessons.evaluate_js("!document.body.innerText.includes('Група на паузі')"))
         check('postponed_lesson_marked', lessons.evaluate_js("document.body.innerText.includes('перенесено')"))
+        reports = manager.windows[ids['reports']]
+        reports_data = json.load(urllib.request.urlopen('http://127.0.0.1:8769/api/widgets/reports'))
+        report = next(item for item in reports_data['items'] if item['title'] == 'Група без Telegram-чату')
+        check('reports_widget_shows_review_queue', wait(reports, "[...document.querySelectorAll('.widget-item-body')].some(b => b.innerText.includes('Група без Telegram-чату') && b.innerText.includes('Не вибрано Telegram-чат'))"))
+        reports.evaluate_js("[...document.querySelectorAll('.widget-item-body')].find(b => b.innerText.includes('Група без Telegram-чату')).click()")
+        check('report_deep_link', wait(host, f"location.pathname === '/parents-report' && new URLSearchParams(location.search).get('lesson_id') === '{report['id']}' && new URLSearchParams(location.search).get('lesson_date') === '{report['date']}'"))
+        check('report_exact_row_focused', wait(host, f"document.activeElement.id === 'report-lesson-{report['id']}-{report['date']}'"))
+        host.hide()
         manager.resize(ids['calendar'], 410, 580)
         saved = manager._find(ids['calendar'])
         check('custom_size_persisted', saved['position']['width'] == 410 and saved['position']['height'] == 580)
-        check('settings_reload', len(WidgetManager(manager.path, lambda *_: True, logs.append).widgets) == 3)
+        check('settings_reload', len(WidgetManager(manager.path, lambda *_: True, logs.append).widgets) == 4)
         result['resource_before_idle'] = resources()
         time.sleep(15)
         result['resource_after_idle'] = resources()
@@ -237,7 +263,7 @@ def run():
         for current in manager.windows.values():
             current.events.loaded.wait(30)
             wait(current, "!!document.querySelector('.desktop-widget')")
-        check('restart_restores_all_widgets', len(manager.windows) == 3)
+        check('restart_restores_all_widgets', len(manager.windows) == 4)
         check('restart_restores_geometry', manager._find(ids['calendar'])['position']['width'] == 410)
         check('no_native_errors', not logs)
         result['ok'] = True

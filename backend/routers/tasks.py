@@ -234,7 +234,7 @@ def create_task(payload: CreateTask, db: Session = Depends(get_db)):
         return serialize(existing, db)
     values = validated_values(db, payload.model_dump())
     if payload.reminder_preferences is not None:
-        values['reminder_preferences'] = json.dumps(payload.reminder_preferences.model_dump())
+        values['reminder_preferences'] = serialize_reminder_override(payload.reminder_preferences)
     now = utc_now()
     item = PlannerItem(id=item_id, **values, created_at=now, updated_at=now,
                        completed_at=now if values["status"] == "done" else None)
@@ -343,7 +343,7 @@ def edit_task(item_id: str, payload: EditTask, db: Session = Depends(get_db)):
         data.update(time=None, end_date=None, end_time=None)
     values = validated_values(db, data, item_id)
     if 'reminder_preferences' in payload.model_fields_set:
-        values['reminder_preferences'] = json.dumps(payload.reminder_preferences.model_dump()) if payload.reminder_preferences else None
+        values['reminder_preferences'] = serialize_reminder_override(payload.reminder_preferences)
     now = utc_now()
     values.update(updated_at=now, revision=payload.revision + 1,
                   completed_at=(item.completed_at or now) if values["status"] == "done" else None)
@@ -416,6 +416,11 @@ class ReminderPreferencesRequest(BaseModel):
     occurrence_key: str | None = Field(default=None, max_length=80)
 
 
+def serialize_reminder_override(preferences):
+    values = preferences.model_dump(exclude_unset=True) if preferences is not None else None
+    return json.dumps(values) if values else None
+
+
 @router.put('/{item_id}/reminder-preferences')
 def set_reminder_preferences(item_id: str, payload: ReminderPreferencesRequest, db: Session = Depends(get_db)):
     item = get_item(db, item_id)
@@ -438,18 +443,18 @@ def set_reminder_preferences(item_id: str, payload: ReminderPreferencesRequest, 
     if changed.rowcount != 1:
         db.rollback()
         raise HTTPException(409, 'Подія вже змінилася. Оновіть її')
+    preferences = serialize_reminder_override(payload.reminder_preferences)
     if key:
         row = db.query(PlannerReminderOverride).filter_by(item_id=item_id, occurrence_key=key).first()
-        if payload.reminder_preferences is None:
+        if preferences is None:
             if row:
                 db.delete(row)
         elif row:
-            row.preferences = json.dumps(payload.reminder_preferences.model_dump())
+            row.preferences = preferences
         else:
-            db.add(PlannerReminderOverride(item_id=item_id, occurrence_key=key,
-                preferences=json.dumps(payload.reminder_preferences.model_dump())))
+            db.add(PlannerReminderOverride(item_id=item_id, occurrence_key=key, preferences=preferences))
     else:
-        item.reminder_preferences = json.dumps(payload.reminder_preferences.model_dump()) if payload.reminder_preferences else None
+        item.reminder_preferences = preferences
     pending_job = db.query(PlannerSyncJob).filter_by(item_id=item_id).first()
     if pending_job:
         pending_job.revision = item.revision
@@ -469,6 +474,8 @@ def add_reminder(item_id: str, payload: ReminderRequest, db: Session = Depends(g
         raise HTTPException(422, "Виберіть майбутній час нагадування")
     previous = db.query(PlannerReminder).filter_by(item_id=item_id, channel=payload.channel,
                                                  remind_at=at.isoformat()).first()
+    if previous and previous.channel == 'telegram' and previous.generated and previous.state == 'cancel_pending':
+        raise HTTPException(409, 'Зачекайте, поки Telegram скасує попереднє нагадування, і спробуйте знову')
     if not previous:
         previous = PlannerReminder(item_id=item_id, channel=payload.channel, remind_at=at.isoformat(),
                                    revision=item.revision, updated_at=utc_now())
@@ -477,6 +484,9 @@ def add_reminder(item_id: str, payload: ReminderRequest, db: Session = Depends(g
         previous.state, previous.error, previous.next_attempt_at = 'pending', None, None
         previous.random_id, previous.scheduled_message_id, previous.attempts = None, None, 0
         previous.revision, previous.updated_at = item.revision, utc_now()
+    if previous.channel == 'telegram':
+        # A manual request at the same time adopts the row and survives preset cleanup.
+        previous.generated = 0
     try:
         db.commit()
     except IntegrityError:

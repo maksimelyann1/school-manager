@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from database import get_db
 from models import ParentReportLesson, ParentReportSettings
-from routers.parents_report import KYIV_TZ, _lesson_schedule_context
+from routers.parents_report import KYIV_TZ, _collect_pending, _lesson_schedule_context
 from services.planner.routes import PlannerRoute
 
 router = APIRouter(prefix='/widgets', tags=['Віджети'], route_class=PlannerRoute)
@@ -28,3 +28,24 @@ def upcoming_lessons(db: Session = Depends(get_db)):
         result.append({'id': lesson.id, 'title': lesson.group_name, 'start': start.isoformat(), 'end': end.isoformat(),
                        'lesson_code': lesson.lesson_code, 'lesson_title': lesson.lesson_title, 'postponed': schedule['is_postponed']})
     return {'items': sorted(result, key=lambda item: item['start'])[:30]}
+
+
+@router.get('/reports')
+def pending_reports(db: Session = Depends(get_db)):
+    settings = db.query(ParentReportSettings).first() or ParentReportSettings()
+    # Match the review queue without persisting any inferred Telegram mappings.
+    with db.no_autoflush:
+        pending = _collect_pending(db, settings)
+    return {
+        'count': len(pending),
+        'auto_enabled': bool(settings.auto_reports_enabled),
+        'items': [{
+            'id': item['id'],
+            'title': item['group_name'],
+            'date': item['lesson_run_date'],
+            'end_time': item['end_time'],
+            'delivery_status': item['delivery_status'],
+            'manual_required': item['manual_required'],
+            'mapping_ready': item['mapping_ready'],
+        } for item in pending[:20]],
+    }

@@ -9,7 +9,7 @@ from routers import planner_reminders
 from services.planner import google_sync, reminders
 from services.planner.items import utc_now
 from services.planner.reminder_policy import reconcile_calendar_reminders, reconcile_item_reminders
-from task_models import PlannerCalendar, PlannerConnection, PlannerItem, PlannerReminder, PlannerSyncJob
+from task_models import PlannerCalendar, PlannerConnection, PlannerItem, PlannerReminder, PlannerReminderOverride, PlannerSyncJob
 
 
 class ReminderPolicyTests(PlannerFixture):
@@ -50,6 +50,50 @@ class ReminderPolicyTests(PlannerFixture):
         item = self.create(date='2030-01-02', time='12:00')
         self.assertEqual(item['reminder_preferences'], {'system': False, 'telegram': False, 'minutes_before': 0})
         self.assertEqual(self.rows(item['id']), [])
+
+    def test_telegram_preset_never_schedules_existing_new_or_imported_events_by_itself(self):
+        existing = self.event()
+        shared = self.connect(managed=False)
+        response = self.client.put('/api/planner/reminder-settings', json={
+            'defaults': {'telegram': True},
+            'calendars': [{'calendar_id': shared.id, 'preferences': {'telegram': True}}],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()['defaults']['telegram'])
+        self.assertTrue(response.json()['calendars'][0]['effective']['telegram'])
+        added = self.event()
+        google_sync.apply_remote(self.db, shared, {'id': 'shared', 'etag': 'v1', 'summary': 'Імпортована подія',
+            'start': {'date': '2030-01-03'}, 'end': {'date': '2030-01-04'}})
+        reconcile_calendar_reminders(self.db)
+        self.db.commit()
+        for item_id in (existing['id'], added['id'], self.db.query(PlannerItem).filter_by(source='google').one().id):
+            self.assertEqual([row.channel for row in self.rows(item_id)], ['system'])
+            self.assertFalse(self.client.get(f'/api/tasks/{item_id}').json()['reminder_preferences']['telegram'])
+
+    def test_telegram_opt_in_does_not_freeze_desktop_or_timing_defaults(self):
+        item = self.event(reminder_preferences={'telegram': True})
+        self.assertEqual(item['reminder_preferences_override'], {'telegram': True})
+        response = self.client.put('/api/planner/reminder-settings', json={
+            'defaults': {'system': False, 'telegram': False, 'minutes_before': 30},
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        active = [row for row in self.rows(item['id']) if row.state == 'pending']
+        self.assertEqual([(row.channel, row.remind_at) for row in active], [('telegram', '2030-01-02T09:30:00+00:00')])
+
+    def test_manual_request_can_reuse_a_cancelled_inherited_telegram_slot(self):
+        item = self.event()
+        stale = PlannerReminder(item_id=item['id'], channel='telegram', remind_at='2030-01-02T10:00:00+00:00',
+                                generated=1, state='cancelled', updated_at=utc_now())
+        self.db.add(stale)
+        self.db.commit()
+        response = self.client.post(f"/api/tasks/{item['id']}/reminders", json={
+            'revision': 1, 'channel': 'telegram', 'date': '2030-01-02', 'time': '12:00'
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        reconcile_calendar_reminders(self.db)
+        self.db.commit()
+        telegram = next(row for row in self.rows(item['id']) if row.channel == 'telegram')
+        self.assertEqual((telegram.id, telegram.generated, telegram.state), (stale.id, 0, 'pending'))
 
     def test_edit_follows_event_time_preserves_channel_and_identity(self):
         item = self.event(reminder_preferences={'system': True, 'telegram': True, 'minutes_before': 15})
@@ -250,3 +294,58 @@ class CleanTelegramReminderTests(PlannerFixture):
         self.process()
         self.assertEqual(self.telegram.invoke.call_count, 1)
         self.assertEqual(self.reminder.state, 'uncertain')
+
+    def test_first_telegram_tick_cleans_only_inherited_rows(self):
+        self.reminder.generated, self.reminder.state = 1, 'scheduled'
+        self.reminder.account_id, self.reminder.scheduled_message_id = '123', 70
+        self.reminder.text_version = 1
+        future = '2030-01-03T10:00:00+00:00'
+        pending = PlannerReminder(item_id=self.item.id, channel='telegram', remind_at=future, generated=1, updated_at=utc_now())
+        manual = PlannerReminder(item_id=self.item.id, channel='telegram', remind_at='2030-01-04T10:00:00+00:00',
+            account_id='123', scheduled_message_id=71, text_version=1, state='scheduled', updated_at=utc_now())
+        explicit_item = self.create(kind='event', date='2030-01-05', time='12:00', reminder_preferences={'telegram': True})
+        explicit = self.db.query(PlannerReminder).filter_by(item_id=explicit_item['id'], channel='telegram').one()
+        explicit.account_id, explicit.scheduled_message_id, explicit.text_version, explicit.state = '123', 72, 1, 'scheduled'
+        occurrence = PlannerReminder(item_id=explicit_item['id'], channel='telegram', remind_at='2030-01-06T10:00:00+00:00',
+            generated=1, occurrence_key='2030-01-06', account_id='123', scheduled_message_id=73,
+            text_version=1, state='scheduled', updated_at=utc_now())
+        self.db.add_all((pending, manual, occurrence, PlannerReminderOverride(item_id=explicit_item['id'],
+            occurrence_key='2030-01-06', preferences='{"telegram":false}')))
+        self.db.commit()
+        self.telegram.invoke.side_effect = lambda request, **kwargs: SimpleNamespace(
+            messages=[SimpleNamespace(id=value) for value in (70, 71, 72, 73)], updates=[])
+
+        async def queued(label, action, **kwargs):
+            return await action()
+
+        with (patch.object(reminders, 'SessionLocal', self.sessions),
+              patch.object(reminders, 'pyrogram_manager', SimpleNamespace(is_connected=True, client=self.telegram)),
+              patch.object(reminders.telegram_send_queue, 'run', side_effect=queued)):
+            asyncio.run(reminders.process_telegram_reminders())
+        requests = [call.args[0] for call in self.telegram.invoke.call_args_list]
+        self.assertEqual([type(request).__name__ for request in requests], [
+            'GetScheduledHistory', 'DeleteScheduledMessages', 'GetScheduledHistory', 'DeleteScheduledMessages'])
+        self.assertEqual([request.id for request in requests if type(request).__name__ == 'DeleteScheduledMessages'], [[70], [73]])
+        self.db.expire_all()
+        self.assertEqual([row.state for row in (self.reminder, pending, manual, explicit, occurrence)],
+                         ['cancelled', 'cancelled', 'scheduled', 'scheduled', 'cancelled'])
+
+    def test_inherited_cleanup_does_not_delete_an_unverified_text_match_or_access_wrong_account(self):
+        self.reminder.generated, self.reminder.state, self.reminder.random_id = 1, 'cancel_pending', '1234'
+        self.reminder.account_id = '123'
+        self.reminder.message_text, self.reminder.message_schedule_at = 'Збіг тексту', self.reminder.remind_at
+        self.db.commit()
+        target = int(datetime.fromisoformat(self.reminder.remind_at).timestamp())
+        self.telegram.invoke.return_value = SimpleNamespace(messages=[SimpleNamespace(id=77, message='Збіг тексту', date=target)])
+        self.process()
+        self.assertIsNone(self.reminder.scheduled_message_id)
+        self.assertEqual(self.reminder.state, 'cancel_pending')
+        self.assertEqual(type(self.telegram.invoke.call_args.args[0]).__name__, 'GetScheduledHistory')
+
+        self.telegram.invoke.reset_mock()
+        self.telegram.get_me.return_value = SimpleNamespace(id=456)
+        self.reminder.scheduled_message_id = 77
+        self.db.commit()
+        self.process()
+        self.telegram.invoke.assert_not_awaited()
+        self.assertEqual(self.reminder.state, 'cancel_pending')

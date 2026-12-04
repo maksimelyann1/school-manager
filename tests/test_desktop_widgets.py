@@ -67,6 +67,14 @@ class WidgetPlacementTests(unittest.TestCase):
         self.assertLessEqual(bounds['x'] + bounds['width'], 5920)
         self.assertEqual(bounds['width'], 380)
 
+    def test_legacy_display_number_matches_connected_monitor(self):
+        bounds = {'x': -2300, 'y': 200, 'width': 570, 'height': 780}
+        widget = self.widget(bounds)
+        widget['position']['display_id'] = r'\\.\display2'
+        monitors = deepcopy(SCREENS)
+        monitors[1]['device'] = r'\\.\DISPLAY2'
+        self.assertEqual(resolve_position(widget, monitors), bounds)
+
     def test_tiny_work_area_is_fully_visible(self):
         widget = {'size': 'large', 'position': None}
         bounds = resolve_position(widget, [{'id': 'tiny', 'work': {'x': 0, 'y': 0, 'width': 300, 'height': 350}}])
@@ -100,6 +108,18 @@ class WidgetPersistenceTests(unittest.TestCase):
         manager = WidgetManager(self.path, lambda *_: True, self.logs.append)
         manager._show = lambda widget: None
         return manager
+
+    def attach_test_window(self, manager, widget_id, bounds):
+        current = bounds.copy()
+        manager.windows[widget_id] = SimpleNamespace(
+            events=SimpleNamespace(shown=SimpleNamespace(is_set=lambda: True)),
+            move=lambda x, y: current.update(x=x, y=y),
+            resize=lambda width, height: current.update(width=width, height=height),
+            evaluate_js=lambda expression: None,
+            destroy=lambda: None,
+        )
+        manager._bounds = lambda window: current.copy()
+        return current
 
     def test_create_settings_persist_and_remove(self):
         manager = self.manager()
@@ -172,6 +192,80 @@ class WidgetPersistenceTests(unittest.TestCase):
         self.assertEqual(bounds, {'x': 50, 'y': 60, 'width': 450, 'height': 538})
         with self.assertRaises(ValueError): manager.resize_delta(widget_id, float('nan'), 10, 1.25)
 
+    def test_locked_widget_returns_after_disconnect_and_restart(self):
+        monitors = deepcopy(SCREENS)
+        monitors[1].update(id=r'\\?\DISPLAY#LEFT', device=r'\\.\DISPLAY2')
+        manager = self.manager()
+        widget_id = manager.create('calendar')['widgets'][0]['id']
+        origin = {'x': -2300, 'y': 200, 'width': 570, 'height': 780}
+        manager._find(widget_id)['position'] = remember_position(origin, monitors)
+        current = self.attach_test_window(manager, widget_id, origin)
+        with patch('desktop_widgets.sys.platform', 'linux'), patch('desktop_widgets.displays', return_value=monitors) as active:
+            manager.update(widget_id, {'locked': True})
+            saved = self.path.read_text()
+            active.return_value = [monitors[0], monitors[2]]
+            with patch('desktop_widgets.threading.Timer') as timer:
+                manager._display_changed()
+                timer.call_args.args[1]()
+            self.assertTrue(manager.snapshot(widget_id)['widget']['display_missing'])
+            self.assertEqual(current, resolve_position(manager._find(widget_id), [monitors[0]]))
+            manager.shutdown()
+            self.assertEqual(self.path.read_text(), saved)
+
+            restarted = self.manager()
+            current = self.attach_test_window(restarted, widget_id, current)
+            restarted._restore_positions()
+            self.assertGreaterEqual(current['x'], 0)
+            self.assertTrue(restarted._find(widget_id)['locked'])
+            # Windows can reassign the display number while retaining the monitor interface path.
+            returned = {**monitors[1], 'device': r'\\.\DISPLAY4', 'id': monitors[1]['id'].lower()}
+            active.return_value = [monitors[0], returned, monitors[2]]
+            with patch('desktop_widgets.threading.Timer') as timer:
+                restarted._display_changed()
+                timer.call_args.args[1]()
+            self.assertEqual(current, origin)
+            widget = restarted.snapshot(widget_id)['widget']
+            self.assertFalse(widget['display_missing'])
+            self.assertEqual(widget['position']['display_id'], returned['id'])
+            self.assertEqual(self.path.read_text(), saved)
+
+    def test_system_move_and_lock_on_fallback_preserve_monitor(self):
+        manager = self.manager()
+        widget_id = manager.create('calendar')['widgets'][0]['id']
+        origin = {'x': -2300, 'y': 200, 'width': 570, 'height': 780}
+        position = remember_position(origin, SCREENS)
+        manager._find(widget_id)['position'] = position
+        current = self.attach_test_window(manager, widget_id, origin)
+        with patch('desktop_widgets.sys.platform', 'linux'), patch('desktop_widgets.displays', return_value=[SCREENS[0]]):
+            manager.applied[widget_id] = origin
+            current.update(x=50, y=60, width=380, height=520)
+            manager._moved(widget_id)
+            self.assertNotIn(widget_id, manager.timers)
+            self.assertTrue(manager.resize_delta(widget_id, 20, 30, 1))
+            resized = {**position, 'width': 400, 'height': 550}
+            manager.update(widget_id, {'locked': True})
+            self.assertEqual(self.manager()._find(widget_id)['position'], resized)
+
+    def test_user_drag_saves_position_unless_displays_change(self):
+        manager = self.manager()
+        widget_id = manager.create('calendar')['widgets'][0]['id']
+        current = self.attach_test_window(manager, widget_id, {'x': 500, 'y': 400, 'width': 380, 'height': 520})
+        destination = {'x': -2300, 'y': 200, 'width': 570, 'height': 780}
+        with patch('desktop_widgets.sys.platform', 'win32'), patch('desktop_widgets.displays', return_value=SCREENS) as active:
+            with patch.object(manager, '_drag_native', side_effect=lambda window: current.update(destination)):
+                self.assertTrue(manager.begin_drag(widget_id))
+            saved = self.path.read_text()
+            self.assertEqual(self.manager()._find(widget_id)['position'], remember_position(destination, SCREENS))
+
+            def interrupt_drag(window):
+                active.return_value = [SCREENS[0]]
+                current.update(x=500, y=400, width=380, height=520)
+
+            with patch.object(manager, '_drag_native', side_effect=interrupt_drag), patch.object(manager, '_display_changed') as restore:
+                manager.begin_drag(widget_id)
+            restore.assert_called_once_with()
+            self.assertEqual(self.path.read_text(), saved)
+
     def test_widget_shell_style_prepared_before_show(self):
         manager = self.manager()
         widget_id = manager.create('calendar')['widgets'][0]['id']
@@ -182,9 +276,10 @@ class WidgetPersistenceTests(unittest.TestCase):
         manager._native = lambda window, action: action(form)
         manager._place = lambda widget_id: None
         manager._bounds = lambda window: {'x': 50, 'y': 60, 'width': 400, 'height': 500}
-        with patch('desktop_widgets._set_widget_window_style', side_effect=lambda form: order.append(('style', form.ShowInTaskbar))):
+        with (patch('desktop_widgets._set_widget_window_style', side_effect=lambda form: order.append(('style', form.ShowInTaskbar))),
+              patch('desktop_widgets._extend_widget_frame', side_effect=lambda form: order.append(('glass', form.ShowInTaskbar)))):
             manager._ready(widget_id)
-        self.assertEqual(order, [('style', False), ('show', False)])
+        self.assertEqual(order, [('style', False), ('glass', False), ('show', False)])
         self.assertEqual(self.logs, [])
 
     def test_recreated_widget_handle_reapplies_style_without_duplicate_hooks(self):
@@ -192,21 +287,26 @@ class WidgetPersistenceTests(unittest.TestCase):
         window = object()
         form = native_form()
         manager._native = lambda window, action: action(form)
-        with patch('desktop_widgets._set_widget_window_style') as style, patch.dict(sys.modules, {'System': SimpleNamespace(Action=lambda action: action)}):
+        with (patch('desktop_widgets._set_widget_window_style') as style,
+              patch('desktop_widgets._extend_widget_frame') as glass,
+              patch.dict(sys.modules, {'System': SimpleNamespace(Action=lambda action: action)})):
             manager._prepare_native('calendar', window)
             manager._prepare_native('calendar', window)
             self.assertEqual(len(form.HandleCreated.handlers), 1)
             style.reset_mock()
+            glass.reset_mock()
             form.HandleCreated.emit(form)
             self.assertEqual(style.call_count, 2)
             style.assert_called_with(form)
+            self.assertEqual(glass.call_count, 2)
+            glass.assert_called_with(form)
 
     def test_closed_widget_releases_hook_without_changing_reopened_widget(self):
         manager = self.manager()
         old_window, new_window = object(), object()
         old_form, form = native_form(), native_form()
         manager._native = lambda window, action: action(old_form if window is old_window else form)
-        with patch('desktop_widgets._set_widget_window_style'):
+        with patch('desktop_widgets._set_widget_window_style'), patch('desktop_widgets._extend_widget_frame'):
             manager._prepare_native('calendar', old_window)
             manager._prepare_native('calendar', new_window)
         self.assertEqual(old_form.HandleCreated.handlers, [])
@@ -221,7 +321,9 @@ class WidgetPersistenceTests(unittest.TestCase):
         manager = self.manager()
         form = native_form()
         manager._native = lambda window, action: action(form)
-        with patch('desktop_widgets._set_widget_window_style') as style, patch.dict(sys.modules, {'System': SimpleNamespace(Action=lambda action: action)}):
+        with (patch('desktop_widgets._set_widget_window_style') as style,
+              patch('desktop_widgets._extend_widget_frame'),
+              patch.dict(sys.modules, {'System': SimpleNamespace(Action=lambda action: action)})):
             manager._prepare_native('calendar', object())
             style.side_effect = OSError('private native details')
             form.HandleCreated.emit(form)

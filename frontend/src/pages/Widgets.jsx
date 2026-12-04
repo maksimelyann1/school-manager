@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { IconCalendarMonth, IconChecklist, IconSchool, IconLock, IconLockOpen, IconDeviceDesktop, IconEye, IconEyeOff, IconTrash, IconPlus } from '@tabler/icons-react'
+import { IconCalendarMonth, IconChecklist, IconSchool, IconReport, IconLock, IconLockOpen, IconDeviceDesktop, IconEye, IconEyeOff, IconTrash, IconPlus } from '@tabler/icons-react'
 import { desktopCall, widgetChannel, widgetKinds } from '../widgets/bridge'
 import '../widgets/Widgets.css'
 
-const icons = { calendar: IconCalendarMonth, agenda: IconChecklist, lessons: IconSchool }
-const descriptions = { calendar: 'Місяць, події на день і швидке створення.', agenda: 'Найближчі справи та відмітка виконання.', lessons: 'Час уроків з урахуванням перенесень і пауз.' }
+const icons = { calendar: IconCalendarMonth, agenda: IconChecklist, lessons: IconSchool, reports: IconReport }
+const descriptions = {
+    calendar: 'Місяць, події на день і швидке створення.',
+    agenda: 'Найближчі справи та відмітка виконання.',
+    lessons: 'Час уроків з урахуванням перенесень і пауз.',
+    reports: 'Уроки, що потребують звіту, та швидкий перехід до них.',
+}
 
 export default function Widgets() {
     const [state, setState] = useState({ widgets: [], displays: [] })
@@ -37,7 +42,7 @@ export default function Widgets() {
     }
     const update = (id, values) => run('update_widget', id, values)
     return <div className="widgets-page">
-        <header className="page-header"><div><h2>Віджети</h2><p>Календар і справи під рукою на робочому столі</p></div></header>
+        <header className="page-header"><div><h2>Віджети</h2><p>Календар, справи, уроки й звіти на робочому столі</p></div></header>
         {(error || state.error) && <p className="widgets-error" role="alert">{error || state.error}</p>}
         {!available && <p className="widgets-note">Відкрийте цю вкладку у настільній програмі, щоб додати віджети на робочий стіл.</p>}
         <section className="widgets-library" aria-label="Додати віджет">
@@ -59,7 +64,7 @@ export default function Widgets() {
                         {widget.display_missing && <option value={widget.position.display_id}>Від’єднаний екран</option>}
                         {state.displays.map((d, i) => <option key={d.id} value={d.id}>{i + 1} · {d.name}{d.primary ? ' · головний' : ''}</option>)}
                     </select></label>
-                    <label className="widget-opacity">Прозорість <output>{100 - widget.opacity}%</output><input type="range" min="0" max="65" step="5" defaultValue={100 - widget.opacity} key={widget.opacity} disabled={busy} aria-label="Прозорість віджета" onPointerUp={e => update(widget.id, { opacity: 100 - Number(e.currentTarget.value) })} onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) update(widget.id, { opacity: 100 - Number(e.currentTarget.value) }) }} /></label>
+                    <label className="widget-opacity">Прозорість фону <output>{100 - widget.opacity}%</output><input type="range" min="0" max="65" step="5" defaultValue={100 - widget.opacity} key={widget.opacity} disabled={busy} aria-label="Прозорість фону віджета" onPointerUp={e => update(widget.id, { opacity: 100 - Number(e.currentTarget.value) })} onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) update(widget.id, { opacity: 100 - Number(e.currentTarget.value) }) }} /></label>
                 </div>
                 <footer><button className={`widget-lock-toggle ${widget.locked ? 'is-on' : ''}`} aria-pressed={widget.locked} disabled={busy} onClick={() => update(widget.id, { locked: !widget.locked })}>{widget.locked ? <IconLock size={16} /> : <IconLockOpen size={16} />}{widget.locked ? 'Позицію закріплено' : 'Можна переміщувати'}</button>
                     <label className="widget-check"><input type="checkbox" checked={widget.on_top} disabled={busy} onChange={e => update(widget.id, { on_top: e.target.checked })} />Поверх інших вікон</label></footer>

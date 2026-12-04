@@ -12,11 +12,17 @@ export function plannerGoogleDefaults(form, current, google, syncPreference) {
     return calendar ? { ...form, google_enabled: true, google_calendar_id: calendar.id } : form
 }
 
-export function plannerReminderDefaults(form, settings) {
+export function plannerReminderDefaults(form, settings, current = form) {
     const defaults = { system: form.kind === 'event', telegram: false, minutes_before: 0, all_day_time: '09:00', ...(settings?.defaults || {}) }
-    if (form.kind !== 'event') defaults.system = defaults.telegram = false
+    if (form.kind !== 'event') return { ...defaults, system: false, telegram: false }
     const calendar = (form.google_enabled || form.source === 'google') && settings?.calendars?.find(value => value.calendar_id === Number(form.google_calendar_id))
-    return { ...defaults, ...(form.kind === 'event' ? calendar?.preferences : {}) }
+    const chosen = { ...defaults, ...calendar?.preferences }
+    return { ...chosen, telegram: !current.id && form.source !== 'google' && !!chosen.telegram }
+}
+
+export function plannerReminderPayload(current, defaults, override, dirty) {
+    if (!current.id && (override?.telegram ?? defaults.telegram)) return { ...override, telegram: true }
+    return dirty ? override : undefined
 }
 
 // Keep legacy metadata on existing records; the editor only changes calendar fields.

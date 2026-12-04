@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from logika_client import LOGIKA_RECONNECT_MESSAGE, LogikaAuthError, LogikaClient, LogikaSessionExpired
 from models import LogikaSettings
 from services.logika_session import LogikaSession
+from startup_state import startup_state
 
 
 class LogikaSessionTests(unittest.TestCase):
@@ -46,7 +47,7 @@ class LogikaSessionTests(unittest.TestCase):
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
-        return response
+        return response() if callable(response) else response
 
     @staticmethod
     def saved_client(access_token="old-access", refresh_token="old-refresh", xsrf_token="example-xsrf",
@@ -134,7 +135,7 @@ class LogikaSessionTests(unittest.TestCase):
 
     def test_rotated_credentials_survive_temporary_csrf_failure_and_resume_without_login(self):
         for failure in (httpx.ConnectError("temporary"), httpx.Response(503),
-                        httpx.Response(200, json={}), httpx.Response(200, text="temporary")):
+                        httpx.Response(401), httpx.Response(200, json={}), httpx.Response(200, text="temporary")):
             with self.subTest(failure=type(failure).__name__):
                 self.requests.clear()
                 self.responses = [httpx.Response(401), httpx.Response(200, json=self.refresh_payload()), failure]
@@ -179,10 +180,26 @@ class LogikaSessionTests(unittest.TestCase):
     def test_unauthorized_retry_does_not_refresh_twice_or_log_in(self):
         self.responses = [httpx.Response(401), *self.renewal_responses(),
                           httpx.Response(401)]
-        with self.assertRaises(LogikaSessionExpired):
-            self.saved_client().get_group_schedule(77)
+        client = self.saved_client()
+        with self.assertRaises(httpx.HTTPStatusError):
+            client.get_group_schedule(77)
         self.assertEqual(self.calls(), [("GET", "/schedule"), ("POST", "/auth/refresh_token"),
                                        ("GET", "/csrf-token"), ("GET", "/schedule")])
+        self.assertEqual((client.access_token, client.refresh_token), ("new-access", "new-refresh"))
+
+    def test_cancellation_during_refresh_keeps_rotated_tokens(self):
+        client = self.saved_client()
+
+        def rotate_and_cancel():
+            client.cancel()
+            return httpx.Response(200, json=self.refresh_payload())
+
+        self.responses = [rotate_and_cancel]
+        with self.assertRaisesRegex(LogikaAuthError, "скасовано"):
+            client.refresh_access_token()
+        self.assertEqual((client.access_token, client.refresh_token, client.xsrf_token),
+                         ("new-access", "new-refresh", None))
+        self.assertEqual(self.calls(), [("POST", "/auth/refresh_token")])
 
     def test_temporary_refresh_error_does_not_discard_existing_session(self):
         failures = [httpx.Response(code) for code in (400, 403, 429, 503)] + [httpx.ConnectError("temporary")]
@@ -203,6 +220,8 @@ class LogikaSessionTests(unittest.TestCase):
 
 class LogikaSessionPersistenceTests(unittest.TestCase):
     def setUp(self):
+        startup_state.reset()
+        self.addCleanup(startup_state.reset)
         engine = create_engine("sqlite:///:memory:")
         self.addCleanup(engine.dispose)
         LogikaSettings.__table__.create(engine)
@@ -250,6 +269,20 @@ class LogikaSessionPersistenceTests(unittest.TestCase):
             rotated = SimpleNamespace(access_token="new", refresh_token="new-r", xsrf_token="new-x")
             self.assertFalse(session.save(db, rotated, recovered=True))
             self.assertIsNone(settings.access_token)
+
+    def test_only_current_session_can_publish_a_successful_read(self):
+        with self.sessions() as db:
+            session = LogikaSession(db.get(LogikaSettings, self.settings_id))
+            startup_state.set('logika', 'error', 'network offline')
+            session.note_success(db)
+            self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
+            with self.sessions.begin() as foreground:
+                current = foreground.get(LogikaSettings, self.settings_id)
+                current.login = current.password = current.access_token = None
+            startup_state.set('logika', 'skipped', 'Logika не підключена')
+            session.note_success(db)
+            session.note_failure(db)
+            self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'skipped')
 
     def test_legacy_database_migration_adds_only_nullable_cooldown_timestamp(self):
         import database

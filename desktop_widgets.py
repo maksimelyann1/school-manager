@@ -8,7 +8,10 @@ import sys
 import threading
 from uuid import uuid4
 
-from desktop_widget_layout import KINDS, SIZES, remember_position, resolve_position, validate_change
+from desktop_widget_layout import (
+    KINDS, SIZES, choose_display, find_display, remember_position, remember_resized_position,
+    resolve_position, validate_change,
+)
 
 
 def _set_widget_window_style(form):
@@ -33,6 +36,22 @@ def _set_widget_window_style(form):
         # Refresh cached frame styles without moving, raising or activating the widget.
         if not user.SetWindowPos(handle, None, 0, 0, 0, 0, 0x37):
             raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _extend_widget_frame(form):
+    from System.Drawing import Color
+    # The pywebview color key makes the WebView2 host pass mouse input through.
+    form.TransparencyKey = Color.Empty
+    form.BackColor = Color.Black
+    try:
+        dwm = ctypes.WinDLL('dwmapi')
+        dwm.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.POINTER(ctypes.c_int)]
+        margins = (ctypes.c_int * 4)(-1, -1, -1, -1)
+        if dwm.DwmExtendFrameIntoClientArea(int(form.Handle.ToInt64()), margins):
+            raise RuntimeError('DWM frame extension failed')
+    except (OSError, RuntimeError):
+        form.BackColor = Color.FromArgb(17, 24, 39)
+        raise
 
 
 def widget_action(manager, method, *args, **kwargs):
@@ -104,6 +123,9 @@ class WidgetApi:
     def open_widget_lesson(self, lesson_id):
         return widget_action(self._manager, 'open_target', lesson_id=lesson_id)
 
+    def open_widget_report(self, lesson_id=None, lesson_date=None):
+        return widget_action(self._manager, 'open_target', lesson_id=lesson_id, date=lesson_date, reports=True)
+
     def begin_widget_drag(self):
         return widget_action(self._manager, 'begin_drag', self._id)
 
@@ -171,7 +193,11 @@ class WidgetManager:
             monitors = displays()
             for widget in values:
                 widget['opened'] = widget['id'] in self.windows
-                widget['display_missing'] = bool(widget.get('position') and not any(d['id'] == widget['position']['display_id'] for d in monitors))
+                position = widget.get('position')
+                monitor = find_display(monitors, position['display_id']) if position else None
+                widget['display_missing'] = bool(position and monitor is None)
+                if monitor:
+                    position['display_id'] = monitor['id']
             return {'widgets': values, 'widget': next((w for w in values if w['id'] == widget_id), None), 'displays': monitors, 'error': self.load_error}
 
     def start(self):
@@ -211,7 +237,8 @@ class WidgetManager:
             width, height = SIZES[widget['size']]
             window = self.create_window(f"{KINDS[widget['kind']]} · School Manager", f"{self.base_url}/widgets.html?id={widget['id']}",
                 width=width, height=height, min_size=(280, 300), frameless=True, easy_drag=False, resizable=False,
-                hidden=True, background_color='#111827', on_top=widget['on_top'], js_api=WidgetApi(self, widget['id']))
+                hidden=True, transparent=sys.platform == 'win32', background_color='#111827',
+                on_top=widget['on_top'], js_api=WidgetApi(self, widget['id']))
             self.windows[widget['id']] = window
             window.events.loaded += lambda: self._ready(widget['id'])
             window.events.moved += lambda *args: self._moved(widget['id'])
@@ -239,6 +266,7 @@ class WidgetManager:
                     try:
                         if not sender.IsDisposed and sender.IsHandleCreated:
                             _set_widget_window_style(sender)
+                            _extend_widget_frame(sender)
                     except Exception as error:
                         self.log(f'Віджети: стиль вікна, {type(error).__name__}')
                 def handle_created(sender, _args):
@@ -251,6 +279,10 @@ class WidgetManager:
             # WinForms can recreate the HWND here; subscribe before changing the property.
             form.ShowInTaskbar = False
             _set_widget_window_style(form)
+            try:
+                _extend_widget_frame(form)
+            except (OSError, RuntimeError) as error:
+                self.log(f'Віджети: прозорість фону, {type(error).__name__}')
         self._native(window, prepare)
 
     def _bounds(self, window):
@@ -265,10 +297,13 @@ class WidgetManager:
     def _place(self, widget_id):
         with self.lock:
             window = self.windows.get(widget_id)
-            if not window or not window.events.shown.is_set():
+            if self.stopping or not window or not window.events.shown.is_set():
+                return
+            monitors = displays()
+            if not monitors:
                 return
             widget = self._find(widget_id)
-            bounds = resolve_position(widget, displays(), self.widgets.index(widget))
+            bounds = resolve_position(widget, monitors, self.widgets.index(widget))
             self.applied[widget_id] = bounds
         if sys.platform == 'win32':
             def apply(form):
@@ -276,7 +311,6 @@ class WidgetManager:
                 user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
                 user.SetWindowPos(int(form.Handle.ToInt64()), None, bounds['x'], bounds['y'], bounds['width'], bounds['height'], 0x14)
                 form.TopMost = widget['on_top']
-                form.Opacity = widget['opacity'] / 100
                 _set_widget_window_style(form)
                 gdi = ctypes.WinDLL('gdi32')
                 gdi.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
@@ -304,8 +338,9 @@ class WidgetManager:
                 window.show()
                 self._place(widget_id)
                 widget = self._find(widget_id)
-                if not widget.get('position'):
-                    widget['position'] = remember_position(self._bounds(window), displays())
+                monitors = displays()
+                if not widget.get('position') and monitors:
+                    widget['position'] = remember_position(self._bounds(window), monitors)
                     self._save()
         except Exception as error:
             self.log(f'Віджети: відкриття, {type(error).__name__}')
@@ -315,43 +350,38 @@ class WidgetManager:
             window = self.windows.get(widget_id)
             if self.stopping or not window or widget_id not in self.applied:
                 return
-            if self._bounds(window) == self.applied[widget_id]:
+            if not self._find(widget_id)['locked'] or self._bounds(window) == self.applied[widget_id]:
                 return
             timer = self.timers.pop(widget_id, None)
             if timer:
                 timer.cancel()
-            timer = threading.Timer(.35, self._remember, args=(widget_id,))
+            timer = threading.Timer(.35, self._restore_locked, args=(widget_id, window))
             timer.daemon = True
             self.timers[widget_id] = timer
             timer.start()
 
-    def _remember(self, widget_id):
+    def _restore_locked(self, widget_id, window):
         try:
             with self.lock:
-                self.timers.pop(widget_id, None)
-                window = self.windows.get(widget_id)
-                if not window or self.stopping:
+                if self.stopping or self.windows.get(widget_id) is not window:
                     return
-                widget = self._find(widget_id)
-                if not widget['locked']:
-                    bounds = self._bounds(window)
-                    widget['position'] = remember_position(bounds, displays())
-                    self.applied[widget_id] = bounds
-                    self._save()
+                self.timers.pop(widget_id, None)
+                if not self._find(widget_id)['locked']:
                     return
             self._place(widget_id)
         except Exception as error:
-            self.log(f'Віджети: збереження позиції, {type(error).__name__}')
+            self.log(f'Віджети: відновлення позиції, {type(error).__name__}')
 
     def update(self, widget_id, changes):
         with self.lock:
             widget = self._find(widget_id)
             window = self.windows.get(widget_id)
-            if changes.get('locked') is True and not widget['locked'] and window:
-                widget['position'] = remember_position(self._bounds(window), displays())
-            if 'display_id' in changes and not any(d['id'] == changes['display_id'] for d in displays()):
-                raise ValueError('Цей екран зараз не підключений')
             updated = validate_change(widget, changes)
+            if 'display_id' in changes:
+                monitor = find_display(displays(), changes['display_id'])
+                if monitor is None:
+                    raise ValueError('Цей екран зараз не підключений')
+                updated['position']['display_id'] = monitor['id']
             self.widgets[self.widgets.index(widget)] = updated
             self._save()
         if not updated['visible'] and window:
@@ -403,19 +433,41 @@ class WidgetManager:
 
     def begin_drag(self, widget_id):
         with self.lock:
-            if self._find(widget_id)['locked']:
-                return False
+            widget = self._find(widget_id)
             window = self.windows.get(widget_id)
-        if window and sys.platform == 'win32':
-            user = ctypes.WinDLL('user32')
-            user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-            user.SendMessageW.restype = ctypes.c_ssize_t
-            def drag(form):
-                user.ReleaseCapture()
-                user.SendMessageW(int(form.Handle.ToInt64()), 0xA1, 2, 0)
-            self._native(window, drag)
-            return True
-        return False
+            if self.stopping or widget['locked'] or not window or sys.platform != 'win32':
+                return False
+            initial_bounds = self._bounds(window)
+            initial_displays = displays()
+            initial_position = widget['position']
+            initial_display_timer = self.display_timer
+        self._drag_native(window)
+        with self.lock:
+            if self.stopping or self.windows.get(widget_id) is not window:
+                return True
+            widget = self._find(widget_id)
+            monitors = displays()
+            if monitors != initial_displays or self.display_timer is not initial_display_timer:
+                self._display_changed()
+            elif not widget['locked'] and widget['position'] == initial_position and monitors:
+                # Windows also moves windows during display changes. Save only a completed user drag.
+                bounds = self._bounds(window)
+                if bounds != initial_bounds:
+                    widget['position'] = remember_position(bounds, monitors)
+                    self.applied[widget_id] = bounds
+                    self._save()
+        return True
+
+    def _drag_native(self, window):
+        user = ctypes.WinDLL('user32')
+        user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user.SendMessageW.restype = ctypes.c_ssize_t
+
+        def drag(form):
+            user.ReleaseCapture()
+            user.SendMessageW(int(form.Handle.ToInt64()), 0xA1, 2, 0)
+
+        self._native(window, drag)
 
     def resize(self, widget_id, width, height):
         with self.lock:
@@ -425,18 +477,18 @@ class WidgetManager:
             if type(width) not in (int, float) or type(height) not in (int, float) or not 280 <= width <= 1000 or not 300 <= height <= 1200:
                 raise ValueError('Некоректний розмір')
             monitors = displays()
+            if not monitors:
+                return False
             bounds = self._bounds(self.windows[widget_id])
-            from desktop_widget_layout import choose_display
             screen = choose_display(bounds, monitors)
             desired = {**bounds, 'width': round(width * screen.get('scale', 1)), 'height': round(height * screen.get('scale', 1))}
-            widget['position'] = remember_position(desired, monitors)
+            widget['position'] = remember_resized_position(widget, desired, monitors)
             self._save()
         self._place(widget_id)
         return True
 
     def resize_delta(self, widget_id, delta_x, delta_y, pixel_ratio):
         import math
-        from desktop_widget_layout import choose_display
         if any(type(value) not in (int, float) or not math.isfinite(value) for value in (delta_x, delta_y, pixel_ratio)) or not .5 <= pixel_ratio <= 4 or abs(delta_x) > 5000 or abs(delta_y) > 5000:
             raise ValueError('Некоректна зміна розміру')
         with self.lock:
@@ -444,6 +496,8 @@ class WidgetManager:
             if widget['locked'] or max(abs(delta_x), abs(delta_y)) < 1:
                 return False
             monitors = displays()
+            if not monitors:
+                return False
             bounds = self._bounds(self.windows[widget_id])
             screen = choose_display(bounds, monitors)
             scale, work = screen.get('scale', 1), screen['work']
@@ -451,7 +505,7 @@ class WidgetManager:
                 lower = min(work[key], max(200 * scale, minimum * pixel_ratio))
                 upper = min(work[key], 1600 * scale, maximum * pixel_ratio)
                 bounds[key] = round(max(lower, min(upper, bounds[key] + delta * pixel_ratio)))
-            widget['position'] = remember_position(bounds, monitors)
+            widget['position'] = remember_resized_position(widget, bounds, monitors)
             self._save()
         self._place(widget_id)
         return True
@@ -470,7 +524,11 @@ class WidgetManager:
             self.display_timer.start()
 
     def _restore_positions(self):
-        for widget_id in list(self.windows):
+        with self.lock:
+            if self.stopping:
+                return
+            widget_ids = list(self.windows)
+        for widget_id in widget_ids:
             try:
                 self._place(widget_id)
             except Exception as error:
@@ -479,13 +537,6 @@ class WidgetManager:
     def shutdown(self):
         with self.lock:
             self.stopping = True
-            for widget_id in list(self.timers):
-                window = self.windows.get(widget_id)
-                widget = next((w for w in self.widgets if w['id'] == widget_id), None)
-                if window and widget and not widget['locked']:
-                    widget['position'] = remember_position(self._bounds(window), displays())
-            if self.timers:
-                self._save()
             for timer in self.timers.values():
                 timer.cancel()
             self.timers.clear()

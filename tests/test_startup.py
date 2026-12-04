@@ -1,5 +1,7 @@
 import asyncio
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -13,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 import main
+from logika_client import LogikaClient
 from models import Base, LogikaSettings
 from startup_state import startup_state
 
@@ -34,7 +37,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                        "services.planner.reminders.init_scheduler",
                        "main.parents_report.init_scheduler", "main.auto_messages.init_scheduler",
                        "main.auto_messages.scheduler.start", "main.auto_messages.scheduler.shutdown",
-                       "main.stickers.cancel_sticker_cache_warmup", "logger.log_event"]:
+                       "main.stickers.cancel_sticker_cache_warmup", "main.logika.log_event", "logger.log_event"]:
             self.stack.enter_context(patch(target))
         self.stack.enter_context(patch.object(main.planner_google.oauth, "stop", AsyncMock()))
         startup_state.reset()
@@ -84,10 +87,11 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled.append(name)
         async def disconnect():
-            self.assertEqual(set(cancelled), {"telegram", "logika"})
+            self.assertEqual(set(cancelled), {"telegram", "logika", "logika_maintenance"})
         main.pyrogram_manager.disconnect.side_effect = disconnect
         with patch.object(main, "_startup_telegram", lambda: pending("telegram")), \
-             patch.object(main, "_startup_logika", lambda: pending("logika")):
+             patch.object(main, "_startup_logika", lambda: pending("logika")), \
+             patch.object(main.logika, "maintain_session_periodically", lambda: pending("logika_maintenance")):
             async with main.lifespan(main.app):
                 await asyncio.sleep(0.01)
             self.assertTrue(all(task.done() for task in main.app.state.startup_tasks))
@@ -103,6 +107,24 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             step = startup_state.snapshot()["steps"]["logika"]
             self.assertEqual(step["state"], "error")
             self.assertIn("Збережені дані", step["message"])
+
+    async def test_late_startup_failure_does_not_replace_newer_success(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_failure():
+            startup_state.set('logika', 'running', 'Спроба оновлення')
+            entered.set()
+            await release.wait()
+            raise OSError('Previous request failed')
+
+        work = asyncio.create_task(main._run_startup_service('logika', delayed_failure, 1))
+        await entered.wait()
+        startup_state.set('logika', 'done', 'Дані оновлено звичайною синхронізацією')
+        release.set()
+        await work
+        self.assertEqual(startup_state.snapshot()['steps']['logika'], {
+            'state': 'done', 'message': 'Дані оновлено звичайною синхронізацією',
+        })
 
     async def test_logika_not_configured_or_disabled_does_not_connect(self):
         with patch.object(main.logika, "sync_schedule", AsyncMock()) as sync:
@@ -125,6 +147,83 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         step = startup_state.snapshot()["steps"]["logika"]
         self.assertEqual(step["state"], "skipped")
         self.assertIn("Перепідключіть Logika", step["message"])
+
+    async def test_logika_session_renews_for_a_week_while_no_reports_are_due(self):
+        now = datetime(2026, 12, 1, 10, tzinfo=timezone.utc)
+        refresh_number = 0
+        last_refresh = now
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+        def respond(request):
+            nonlocal refresh_number, last_refresh
+            if request.url.path == '/csrf-token':
+                return httpx.Response(200, json={'token': 'csrf'})
+            self.assertEqual(request.url.path, '/auth/refresh_token')
+            self.assertEqual(json.loads(request.content)['refreshToken'], f'refresh-{refresh_number}')
+            if now - last_refresh > timedelta(days=1):
+                return httpx.Response(401, json={'messageCode': 'invalid_refresh_token'})
+            refresh_number += 1
+            last_refresh = now
+            return httpx.Response(200, json={'isActive': True, 'accessToken': f'access-{refresh_number}',
+                  'refreshToken': f'refresh-{refresh_number}', 'expirationDate': (now + timedelta(hours=1)).isoformat()})
+
+        with self.sessions.begin() as db:
+            db.add(LogikaSettings(login='example', password='example', access_token='access-0',
+                refresh_token='refresh-0', xsrf_token='csrf', token_expires_at=(now + timedelta(hours=1)).isoformat(),
+                auto_sync_enabled=0))
+        http_client = httpx.Client
+        transport = httpx.MockTransport(respond)
+        with patch.object(main.logika, 'SessionLocal', self.sessions), \
+             patch.object(main.logika, '_sync_lock', asyncio.Lock()), \
+             patch.object(main.logika, 'datetime', Clock), \
+             patch('logika_client.httpx.Client', side_effect=lambda **kwargs: http_client(transport=transport, **kwargs)), \
+             patch.object(LogikaClient, 'authenticate', side_effect=AssertionError('Password login')) as login:
+            await main.logika.maintain_session()
+            self.assertEqual(refresh_number, 0)
+            for _ in range(184):
+                now += timedelta(minutes=55)
+                await main.logika.maintain_session()
+            login.assert_not_called()
+        with self.sessions() as db:
+            settings = db.query(LogikaSettings).one()
+            self.assertEqual(settings.refresh_token, 'refresh-184')
+            self.assertIsNone(settings.last_background_login_at)
+            self.assertIsNone(settings.last_sync_at)
+
+    async def test_logika_maintenance_preserves_session_offline_and_never_logs_in_after_rejection(self):
+        with self.sessions.begin() as db:
+            db.add(LogikaSettings(login='example', password='example', access_token='access', refresh_token='refresh',
+                xsrf_token='csrf', token_expires_at='2020-01-01T00:00:00Z'))
+        http_client = httpx.Client
+        offline = True
+        requests = []
+
+        def respond(request):
+            requests.append(request.url.path)
+            if offline:
+                raise httpx.ConnectError('Offline')
+            return httpx.Response(401, json={'messageCode': 'invalid_refresh_token'})
+
+        with patch.object(main.logika, 'SessionLocal', self.sessions), \
+             patch.object(main.logika, '_sync_lock', asyncio.Lock()), \
+             patch('logika_client.httpx.Client', side_effect=lambda **kwargs: http_client(transport=httpx.MockTransport(respond), **kwargs)), \
+             patch.object(LogikaClient, 'authenticate', side_effect=AssertionError('Password login')) as login:
+            await main.logika.maintain_session()
+            with self.sessions() as db:
+                self.assertEqual(db.query(LogikaSettings).one().refresh_token, 'refresh')
+            offline = False
+            await main.logika.maintain_session()
+            await main.logika.maintain_session()
+            login.assert_not_called()
+        self.assertEqual(requests, ['/auth/refresh_token', '/auth/refresh_token'])
+        with self.sessions() as db:
+            settings = db.query(LogikaSettings).one()
+            self.assertIsNone(settings.refresh_token)
+            self.assertIsNone(settings.last_background_login_at)
 
     async def test_telegram_restores_scheduling_before_optional_group_sync(self):
         client = SimpleNamespace(has_session=lambda: True, connect_with_session=AsyncMock(return_value=True))

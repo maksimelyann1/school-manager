@@ -202,8 +202,6 @@ class LogikaClient:
         with self._get_http_client() as client:
             response = client.get(f"{LOGIKA_API_URL}/csrf-token")
         self._check_cancelled()
-        if response.status_code == 401:
-            raise LogikaSessionExpired()
         response.raise_for_status()
         try:
             data = response.json()
@@ -214,14 +212,18 @@ class LogikaClient:
             raise RuntimeError("Logika повернула некоректний захисний токен сесії")
         self.xsrf_token = token
 
-    def _expires_soon(self):
+    def access_expiry(self) -> Optional[datetime]:
         try:
             expiry = datetime.fromisoformat(self.token_expires_at.replace("Z", "+00:00"))
         except (ValueError, TypeError, AttributeError):
-            return False
+            return None
         if expiry.tzinfo is None:
             expiry = expiry.replace(tzinfo=timezone.utc)
-        return expiry <= datetime.now(timezone.utc) + timedelta(seconds=30)
+        return expiry
+
+    def _expires_soon(self):
+        expiry = self.access_expiry()
+        return expiry is not None and expiry <= datetime.now(timezone.utc) + timedelta(seconds=30)
 
     def refresh_access_token(self) -> Dict[str, Any]:
         """Продовжує існуючу сесію без запуску входу з паролем."""
@@ -231,7 +233,6 @@ class LogikaClient:
         with self._get_http_client() as client:
             resp = client.post(f"{LOGIKA_API_URL}/auth/refresh_token",
                                json={"refreshToken": self.refresh_token})
-        self._check_cancelled()
         if resp.status_code == 401:
             raise LogikaSessionExpired()
         if resp.status_code in (400, 403):
@@ -260,6 +261,8 @@ class LogikaClient:
         self.refresh_token = refresh_token
         self.token_expires_at = data.get("expirationDate") if isinstance(data.get("expirationDate"), str) else None
         self.xsrf_token = None
+        # Even a cancelled caller must save the pair the server has just rotated.
+        self._check_cancelled()
         self._refresh_csrf_token()
         return {"access_token": self.access_token, "refresh_token": self.refresh_token,
                 "xsrf_token": self.xsrf_token, "token_expires_at": self.token_expires_at}
@@ -275,20 +278,26 @@ class LogikaClient:
             self.refresh_access_token()
             refreshed = True
         elif not self.xsrf_token:
-            self._refresh_csrf_token()
+            try:
+                self._refresh_csrf_token()
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 401:
+                    raise
+                self.refresh_access_token()
+                refreshed = True
 
         with self._get_http_client() as client:
             resp = client.request(method, url, **kwargs)
         self._check_cancelled()
         if resp.status_code == 401:
-            if refreshed:
-                raise LogikaSessionExpired()
-            self.refresh_access_token()
-            with self._get_http_client() as retry_client:
-                resp = retry_client.request(method, url, **kwargs)
-            self._check_cancelled()
+            if not refreshed:
+                self.refresh_access_token()
+                with self._get_http_client() as retry_client:
+                    resp = retry_client.request(method, url, **kwargs)
+                self._check_cancelled()
             if resp.status_code == 401:
-                raise LogikaSessionExpired()
+                # A data endpoint cannot tell us whether the refresh token is valid.
+                resp.raise_for_status()
         return resp
 
     def get_schedule(

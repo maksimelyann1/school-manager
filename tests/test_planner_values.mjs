@@ -1,21 +1,35 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { plannerEditorValues, plannerGoogleDefaults, plannerReminderDefaults } from '../frontend/src/utils/plannerValues.js'
+import { plannerEditorValues, plannerGoogleDefaults, plannerReminderDefaults, plannerReminderPayload } from '../frontend/src/utils/plannerValues.js'
 
 const connectedGoogle = { connection: { state: 'connected' }, calendars: [
     { id: 1, visible: true, writable: true },
     { id: 2, visible: true, writable: true, managed: true },
 ] }
 
-test('event notifications inherit calendar preferences, including read-only imports', () => {
-    const settings = { defaults: { system: true, telegram: false, minutes_before: 10, all_day_time: '08:30' }, calendars: [
-        { calendar_id: 4, preferences: { system: false, telegram: true, minutes_before: 30 } },
+test('Telegram presets only precheck the new event, while imports still inherit PC settings', () => {
+    const settings = { defaults: { system: true, telegram: true, minutes_before: 10, all_day_time: '08:30' }, calendars: [
+        { calendar_id: 4, preferences: { system: false, telegram: false, minutes_before: 30 } },
+        { calendar_id: 5, preferences: { system: false, telegram: true, minutes_before: 30 } },
     ] }
     assert.deepEqual(plannerReminderDefaults({ kind: 'event' }, settings), settings.defaults)
-    const imported = plannerReminderDefaults({ kind: 'event', source: 'google', google_enabled: false, google_calendar_id: 4 }, settings)
-    assert.deepEqual(imported, { system: false, telegram: true, minutes_before: 30, all_day_time: '08:30' })
+    const imported = plannerReminderDefaults({ kind: 'event', source: 'google', google_enabled: false, google_calendar_id: 5 }, settings)
+    assert.deepEqual(imported, { system: false, telegram: false, minutes_before: 30, all_day_time: '08:30' })
+    assert.equal(plannerReminderDefaults({ id: 'existing', kind: 'event' }, settings).telegram, false)
+    assert.equal(plannerReminderDefaults({ kind: 'event', google_enabled: true, google_calendar_id: 4 }, settings).telegram, false)
+    assert.equal(plannerReminderDefaults({ kind: 'event', google_enabled: true, google_calendar_id: 5 }, settings).telegram, true)
     assert.equal(plannerReminderDefaults({ kind: 'event', google_calendar_id: 4, google_enabled: false }, settings).system, true)
     assert.equal(plannerReminderDefaults({ kind: 'task', google_enabled: true, google_calendar_id: 4 }, settings).telegram, false)
+})
+
+test('saving a new checked event opts in to Telegram while leaving PC and timing inherited', () => {
+    const defaults = { system: true, telegram: true, minutes_before: 60 }
+    assert.deepEqual(plannerReminderPayload({}, defaults, null, false), { telegram: true })
+    assert.deepEqual(plannerReminderPayload({}, defaults, { telegram: false }, true), { telegram: false })
+    assert.deepEqual(plannerReminderPayload({}, defaults, { system: false }, true), { system: false, telegram: true })
+    assert.equal(plannerReminderPayload({ id: 'existing' }, defaults, null, false), undefined)
+    assert.deepEqual(plannerReminderPayload({ id: 'existing' }, defaults, { system: false }, true), { system: false })
+    assert.equal(plannerReminderPayload({ id: 'existing' }, defaults, null, true), null)
 })
 
 test('a working second Google account remains available when primary needs reauthentication', () => {

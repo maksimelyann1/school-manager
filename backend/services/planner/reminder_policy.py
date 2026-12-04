@@ -30,6 +30,8 @@ def effective_preferences(db, item, occurrence=None, settings=None, overrides=No
     result = {**DEFAULTS, **settings.get('global', {})}
     if item.google_calendar_id:
         result.update(settings.get(f'calendar:{item.google_calendar_id}', {}))
+    # Calendar Telegram settings only prefill the new-event form.
+    result['telegram'] = False
     if item.kind != 'event':
         result.update(system=False, telegram=False)
     result.update(decoded(item.reminder_preferences, {}))
@@ -41,6 +43,12 @@ def effective_preferences(db, item, occurrence=None, settings=None, overrides=No
     return result
 
 
+def telegram_opted_in(item_preferences, occurrence_preferences):
+    item = decoded(item_preferences, {})
+    occurrence = decoded(occurrence_preferences, {})
+    return occurrence.get('telegram', item.get('telegram')) is True
+
+
 def preferences_data(db, item, settings=None, overrides=None):
     value = effective_preferences(db, item, settings=settings)
     override_rows = overrides
@@ -49,6 +57,7 @@ def preferences_data(db, item, settings=None, overrides=None):
                          if item.recurrence and item.recurrence != '[]' else [])
     return {'reminder_preferences': {key: value[key] for key in ('system', 'telegram', 'minutes_before')},
             'reminder_preferences_inherited': not bool(item.reminder_preferences),
+            'reminder_preferences_override': decoded(item.reminder_preferences),
             'reminder_all_day_time': value['all_day_time'],
             'reminder_occurrence_preferences': {row.occurrence_key: decoded(row.preferences, {}) for row in override_rows}}
 
@@ -60,6 +69,19 @@ def cancel_generated(reminder):
         reminder.scheduled_message_id or reminder.random_id) else 'cancelled'
     reminder.next_attempt_at = None
     reminder.updated_at = utc_now()
+
+
+def revoke_inherited_telegram_reminders(db):
+    """Queue cancellation of v2.16 alerts made without an event opt-in."""
+    rows = db.query(PlannerReminder, PlannerItem.reminder_preferences, PlannerReminderOverride.preferences).outerjoin(
+        PlannerItem, PlannerItem.id == PlannerReminder.item_id).outerjoin(
+        PlannerReminderOverride, and_(PlannerReminderOverride.item_id == PlannerReminder.item_id,
+                                     PlannerReminderOverride.occurrence_key == PlannerReminder.occurrence_key)
+    ).filter(PlannerReminder.channel == 'telegram', PlannerReminder.generated == 1,
+             PlannerReminder.state.in_(ACTIVE - {'cancel_pending'}))
+    for reminder, item_preferences, occurrence_preferences in rows:
+        if not telegram_opted_in(item_preferences, occurrence_preferences):
+            cancel_generated(reminder)
 
 
 def reconciliation_context(db):

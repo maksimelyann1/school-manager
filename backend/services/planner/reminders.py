@@ -10,9 +10,10 @@ from database import SessionLocal
 from logger import log_event
 from pyrogram_client import pyrogram_manager
 from system_notifications import show_system_notification
-from task_models import PlannerItem, PlannerReminder
+from task_models import PlannerItem, PlannerReminder, PlannerReminderOverride
 from telegram_send_queue import telegram_send_queue
 from services.planner.items import utc_now, serialize, zone
+from services.planner.reminder_policy import revoke_inherited_telegram_reminders, telegram_opted_in
 
 reminder_lock = asyncio.Lock()
 telegram_reminder_lock = asyncio.Lock()
@@ -32,14 +33,14 @@ def scheduled_timestamp(message):
     return int(scheduled.timestamp()) if isinstance(scheduled, datetime) else scheduled
 
 
-def match_scheduled_message(db, reminder, history):
+def match_scheduled_message(db, reminder, history, *, allow_text_match=True):
     """Accept a known ID, a legacy marker, or one unclaimed exact request match."""
     if reminder.scheduled_message_id:
         return next((message for message in history if message.id == reminder.scheduled_message_id), None)
     legacy = [message for message in history if f'Нагадування №{reminder.id[:12]}' in (getattr(message, 'message', '') or '')]
     if len(legacy) == 1:
         return legacy[0]
-    if not reminder.message_text or not reminder.message_schedule_at:
+    if not allow_text_match or not reminder.message_text or not reminder.message_schedule_at:
         return None
     claimed = {row.scheduled_message_id for row in db.query(PlannerReminder).filter(
         PlannerReminder.id != reminder.id, PlannerReminder.account_id == reminder.account_id,
@@ -68,13 +69,30 @@ async def process_telegram(db, item, reminder, now):
         reminder.next_attempt_at = (now + timedelta(minutes=5)).isoformat()
         db.commit()
         return
+    inherited_cancellation = False
+    if reminder.state == 'cancel_pending' and reminder.generated:
+        occurrence = db.query(PlannerReminderOverride.preferences).filter_by(
+            item_id=reminder.item_id, occurrence_key=reminder.occurrence_key).scalar()
+        inherited_cancellation = not telegram_opted_in(item.reminder_preferences, occurrence)
+        if inherited_cancellation and not reminder.account_id:
+            reminder.error = 'Не вдалося визначити Telegram-акаунт нагадування. Перевірте «Збережене»'
+            reminder.next_attempt_at = (now + timedelta(minutes=5)).isoformat()
+            db.commit()
+            return
     reminder.account_id = str(me.id)
     peer = await client.resolve_peer(me.id)
     target = datetime.fromisoformat(reminder.remind_at)
     text = reminder_text(item, reminder)
     if reminder.state in {'uncertain', 'cancel_pending'} or reminder.scheduled_message_id:
         history = await scheduled_history(client, peer)
-        match = match_scheduled_message(db, reminder, history)
+        match = match_scheduled_message(db, reminder, history, allow_text_match=not inherited_cancellation)
+        if match and inherited_cancellation and db.query(PlannerReminder.id).filter(
+                PlannerReminder.id != reminder.id, PlannerReminder.account_id == reminder.account_id,
+                PlannerReminder.scheduled_message_id == match.id, PlannerReminder.state != 'cancelled').first():
+            reminder.error = 'Не вдалося однозначно визначити повідомлення. Перевірте «Збережене»'
+            reminder.next_attempt_at = (now + timedelta(minutes=5)).isoformat()
+            db.commit()
+            return
         if match:
             reminder.scheduled_message_id = match.id
             if (reminder.state != 'cancel_pending' and target > now and getattr(match, 'message', None) == text
@@ -165,7 +183,8 @@ async def process_telegram(db, item, reminder, now):
         db.commit()
         return
     if result.get('expired'):
-        reminder.state, reminder.updated_at = 'missed', utc_now()
+        if reminder.state != 'cancel_pending':
+            reminder.state, reminder.updated_at = 'missed', utc_now()
         db.commit()
         return
     if result['ok']:
@@ -261,6 +280,9 @@ async def process_telegram_reminders():
     async with telegram_reminder_lock:
         with SessionLocal() as db:
             now = datetime.now(timezone.utc)
+            # Run before selecting sends, even if the independent PC job has not run yet.
+            revoke_inherited_telegram_reminders(db)
+            db.flush()
             # An independent worker keeps slow network requests away from desktop alerts.
             db.query(PlannerReminder).filter_by(channel='telegram', state='scheduled', text_version=0).update({'state': 'pending'})
             db.commit()

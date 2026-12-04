@@ -6,15 +6,15 @@ export const reminderLeadOptions = [0, 5, 10, 15, 30, 60, 120, 1440, 2880, 10080
     label: value === 0 ? 'На початку події' : value >= 1440 ? `За ${value / 1440} дн.` : value >= 60 ? `За ${value / 60} год.` : `За ${value} хв.`,
 }))
 
-export function ReminderChoices({ value, onChange, disabled, selectProps = {} }) {
+export function ReminderChoices({ value, onChange, disabled, telegramLabel = 'Telegram — Збережене', selectProps = {} }) {
     const options = reminderLeadOptions.some(option => option.value === value.minutes_before)
         ? reminderLeadOptions : [...reminderLeadOptions, { value: value.minutes_before, label: `За ${value.minutes_before} хв.` }]
     return <div className="planner-reminder-choices">
         <div className="planner-reminder-channels">
-            <label className="planner-check"><input type="checkbox" checked={!!value.system} disabled={disabled} onChange={event => onChange({ ...value, system: event.target.checked })} />На комп’ютері</label>
-            <label className="planner-check"><input type="checkbox" checked={!!value.telegram} disabled={disabled} onChange={event => onChange({ ...value, telegram: event.target.checked })} />Telegram — Збережене</label>
+            <label className="planner-check"><input type="checkbox" checked={!!value.system} disabled={disabled} onChange={event => onChange({ ...value, system: event.target.checked }, 'system')} />На комп’ютері</label>
+            <label className="planner-check"><input type="checkbox" checked={!!value.telegram} disabled={disabled} onChange={event => onChange({ ...value, telegram: event.target.checked }, 'telegram')} />{telegramLabel}</label>
         </div>
-        <div className="planner-reminder-lead"><span>Коли нагадати</span><AppSelect {...selectProps} disabled={disabled || (!value.system && !value.telegram)} ariaLabel="Коли нагадати" value={value.minutes_before} onChange={minutes => onChange({ ...value, minutes_before: Number(minutes) })} options={options} /></div>
+        <div className="planner-reminder-lead"><span>Коли нагадати</span><AppSelect {...selectProps} disabled={disabled || (!value.system && !value.telegram)} ariaLabel="Коли нагадати" value={value.minutes_before} onChange={minutes => onChange({ ...value, minutes_before: Number(minutes) }, 'minutes_before')} options={options} /></div>
     </div>
 }
 

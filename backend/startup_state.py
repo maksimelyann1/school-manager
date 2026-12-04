@@ -16,10 +16,24 @@ class StartupState:
                 "telegram": {"state": "pending", "message": "Telegram: перевірка підключення"},
                 "logika": {"state": "pending", "message": "Logika: перевірка синхронізації"},
             }
+            self._successes = {key: 0 for key in self._steps}
 
     def set(self, key, state, message):
         with self._lock:
             self._steps[key] = {"state": state, "message": message}
+            if state == "done":
+                self._successes[key] = self._successes.get(key, 0) + 1
+            return self._successes.get(key, 0)
+
+    def success_count(self, key):
+        with self._lock:
+            return self._successes.get(key, 0)
+
+    def fail(self, key, message, *, since_success=None):
+        with self._lock:
+            if since_success is not None and self._successes.get(key, 0) != since_success:
+                return
+            self._steps[key] = {"state": "error", "message": message}
 
     def snapshot(self):
         with self._lock:

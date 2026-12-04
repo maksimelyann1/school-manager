@@ -19,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from logika_client import LogikaAuthError, LogikaClient, LogikaSessionExpired, parse_attendance
 from models import Base, Group, LogikaSettings, ParentReportLesson, ParentReportRun, ParentReportSettings
 from routers import logika, parents_report as reports
+from startup_state import startup_state
 
 
 COURSE = "Фронтенд Н_П"
@@ -48,6 +49,7 @@ def attendance(schedule_id=101, states=("PRESENT", "PRESENT")):
 
 class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        startup_state.reset()
         self.tmp = tempfile.TemporaryDirectory()
         self.engine = create_engine(f"sqlite:///{self.tmp.name}/test.db")
         Base.metadata.create_all(self.engine)
@@ -129,6 +131,7 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         self.stack.enter_context(patch.object(reports, "show_system_notification"))
 
     def tearDown(self):
+        startup_state.reset()
         self.stack.close()
         self.db.close()
         self.engine.dispose()
@@ -818,6 +821,7 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         self.ai.post.assert_not_awaited()
         self.send.assert_not_awaited()
         self.assertEqual(self.db.query(ParentReportRun).count(), 0)
+        self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'error')
         self.assertTrue(any("Автозвіт" in str(call) and "Logika недоступна" in str(call)
                             for call in self.log.call_args_list))
         self.client.get_group_schedule.side_effect = None
@@ -825,6 +829,55 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         await reports.process_auto_reports()
         self.assertEqual(self.send.await_count, 1)
         self.assertEqual(self.ai.post.await_count, 1)
+        self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
+
+    async def test_normal_sync_recovers_startup_error_only_after_successful_read(self):
+        startup_state.set('logika', 'error', 'Не вдалося оновити при запуску без інтернету')
+        self.client.get_schedule.side_effect = OSError('network offline')
+        with self.assertRaises(HTTPException):
+            await logika.sync_schedule(self.db)
+        self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'error')
+
+        self.client.get_schedule.side_effect = None
+        self.client.get_schedule.return_value = [platform_lesson()]
+        result = await logika.sync_schedule(self.db)
+        self.assertTrue(result['success'])
+        self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
+        self.client.authenticate.assert_not_called()
+        self.send.assert_not_awaited()
+        self.assertIsNone(self.config.last_error)
+
+    async def test_connected_read_can_recover_status_even_if_lesson_needs_manual_review(self):
+        startup_state.set('logika', 'error', 'network offline')
+        self.client.get_group_schedule.return_value = []
+        with self.assertRaises(HTTPException):
+            await self.sync()
+        self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
+        self.send.assert_not_awaited()
+
+    async def test_slow_failed_schedule_cannot_replace_a_newer_successful_read(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def offline_schedule(**kwargs):
+            entered.set()
+            release.wait(2)
+            raise OSError('Earlier network request failed')
+
+        self.client.get_schedule.side_effect = offline_schedule
+        other = self.sessions()
+        work = asyncio.create_task(logika.sync_schedule(other))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            await self.sync()
+            self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
+            release.set()
+            with self.assertRaises(HTTPException):
+                await work
+            self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
+        finally:
+            release.set()
+            await asyncio.gather(work, return_exceptions=True)
+            other.close()
 
     async def test_unverifiable_lesson_never_uses_old_material(self):
         cases = [
@@ -998,8 +1051,11 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         def slow_schedule(**kwargs):
             entered.set()
             release.wait(2)
+            self.client.access_token = 'new-access'
+            self.client.refresh_token = 'new-refresh'
             return [platform_lesson()]
         self.client.get_schedule.side_effect = slow_schedule
+        self.client.cancel.side_effect = release.set
         work = asyncio.create_task(logika.sync_schedule(self.db))
         try:
             self.assertTrue(await asyncio.to_thread(entered.wait, 1))
@@ -1010,6 +1066,9 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
             self.client.cancel.assert_called_once()
             self.assertEqual(self.db.query(ParentReportLesson).count(), 1)
             self.client.get_group_schedule.assert_not_called()
+            with self.sessions() as observer:
+                saved = observer.get(LogikaSettings, self.config.id)
+                self.assertEqual((saved.access_token, saved.refresh_token), ('new-access', 'new-refresh'))
         finally:
             release.set()
 

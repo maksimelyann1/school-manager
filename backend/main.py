@@ -88,6 +88,7 @@ async def _startup_logika():
 
 async def _run_startup_service(key, work, timeout):
     from logger import log_event
+    successes = startup_state.success_count(key)
     try:
         await asyncio.wait_for(work(), timeout=timeout)
     except asyncio.CancelledError:
@@ -95,7 +96,7 @@ async def _run_startup_service(key, work, timeout):
         raise
     except Exception as error:
         name = "Telegram" if key == "telegram" else "Logika"
-        startup_state.set(key, "error", f"{name}: не вдалося оновити. Збережені дані доступні; деталі в журналі")
+        startup_state.fail(key, f"{name}: не вдалося оновити. Збережені дані доступні; деталі в журналі", since_success=successes)
         log_event("ERROR", name, f"Фоновий запуск: {error or 'перевищено час очікування'}")
 
 
@@ -128,13 +129,15 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_run_startup_service("logika", _startup_logika, 180)),
     ]
     app.state.startup_tasks = background
+    logika_maintenance = asyncio.create_task(logika.maintain_session_periodically())
     startup_state.set("server", "done", "Локальні дані готові. Завантажуємо інтерфейс…")
     try:
         yield
     finally:
-        for task in background:
+        tasks_to_stop = [*background, logika_maintenance]
+        for task in tasks_to_stop:
             task.cancel()
-        await asyncio.gather(*background, return_exceptions=True)
+        await asyncio.gather(*tasks_to_stop, return_exceptions=True)
         await settings.stop_session_restore()
         await planner_google.oauth.stop()
         try:
@@ -152,7 +155,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Менеджер Телеграм Груп",
     description="Веб-додаток для керування навчальним процесом (Pyrogram)",
-    version="2.16.0",
+    version="2.17.0",
     lifespan=lifespan
 )
 
@@ -272,7 +275,7 @@ else:
     @app.get("/")
     def root():
         return {
-            "message": "Менеджер Телеграм Груп API v2.16 (Pyrogram)",
+            "message": "Менеджер Телеграм Груп API v2.17 (Pyrogram)",
             "docs": "/docs",
             "warning": "Фронтенд не знайдено (немає папки dist)"
         }

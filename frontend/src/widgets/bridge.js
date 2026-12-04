@@ -1,4 +1,4 @@
-export const widgetKinds = { calendar: 'Календар', agenda: 'Мої справи', lessons: 'Найближчі уроки' }
+export const widgetKinds = { calendar: 'Календар', agenda: 'Мої справи', lessons: 'Найближчі уроки', reports: 'Звіти батькам' }
 export const widgetChannel = 'school-manager-widgets'
 
 export async function desktopCall(method, ...args) {
