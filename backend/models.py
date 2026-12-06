@@ -175,6 +175,9 @@ class ParentReportLesson(Base):
     duration_minutes = Column(Integer, nullable=True)
     last_report_date = Column(String, nullable=True)
     absents = Column(Text, nullable=True)
+    # Додаткові учні на відпрацювання (були не весь урок) та дата уроку, до якої вони прив'язані
+    extra_makeup_students = Column(Text, nullable=True)
+    extra_makeup_lesson_date = Column(String, nullable=True)
     postponed_start_at = Column(String, nullable=True)
     postponed_from_date = Column(String, nullable=True)
     postponed_created_at = Column(String, nullable=True)
@@ -246,6 +249,7 @@ class ParentReportRun(Base):
     message = Column(Text, nullable=True)
     error = Column(Text, nullable=True)
     absents = Column(Text, nullable=True)
+    extra_makeup_students = Column(Text, nullable=True)
     is_auto = Column(Integer, nullable=False, default=0)
     is_test = Column(Integer, nullable=False, default=0)
     created_at = Column(String, nullable=False)

@@ -1,9 +1,11 @@
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from pyrogram import raw
 from pyrogram.errors import FloodWait, RPCError
 from pyrogram.types import InputMediaDocument, InputMediaPhoto, InputMediaVideo
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from typing import List, Optional
+from datetime import datetime, timedelta
 import asyncio
 import hashlib
 import httpx
@@ -28,7 +30,7 @@ from file_storage import (
     unique_stored_name,
 )
 from logger import log_event
-from models import Group
+from models import AutoMessage, Group
 from pyrogram_client import pyrogram_manager
 from routers.stickers import refresh_sticker_file_id, resolve_sticker_file_id
 
@@ -357,6 +359,9 @@ def _error_text(error: Exception) -> str:
         "FILE_PARTS_INVALID": "файл завеликий або пошкоджений",
         "PHOTO_INVALID_DIMENSIONS": "некоректний розмір зображення",
         "WEBPAGE_CURL_FAILED": "Telegram не зміг отримати файл за посиланням",
+        "SCHEDULE_DATE_INVALID": "некоректна дата або час відкладеного повідомлення (оберіть час у майбутньому)",
+        "SCHEDULE_TOO_MUCH": "у цій групі вже забагато відкладених повідомлень у Telegram",
+        "SCHEDULE_STATUS_PRIVATE": "у цьому чаті не можна планувати відкладені повідомлення",
     }
     for code, description in known.items():
         if code in text:
@@ -658,16 +663,54 @@ async def send_pyrogram_message(
 
     return await telegram_send_queue.run(label, action, retries=2)
 
-async def _send_to_one_group_inner(group, message, file_data_list, sticker_file_ids, index, total, prefer_cached: bool):
+def _parse_schedule_date(raw_value: Optional[str]) -> Optional[datetime]:
+    """Перевіряє та перетворює дату/час відкладеного повідомлення у локальний datetime для Telegram."""
+    value = (raw_value or "").strip()
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Некоректний формат дати та часу відкладеного повідомлення")
+
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+
+    now = datetime.now()
+    if parsed < now + timedelta(seconds=30):
+        raise HTTPException(
+            status_code=400,
+            detail="Оберіть дату та час у майбутньому (щонайменше через 1 хвилину)",
+        )
+    if parsed > now + timedelta(days=365):
+        raise HTTPException(
+            status_code=400,
+            detail="Telegram дозволяє планувати відкладені повідомлення максимум на 1 рік наперед",
+        )
+    return parsed
+
+
+async def _send_to_one_group_inner(
+    group,
+    message,
+    file_data_list,
+    sticker_file_ids,
+    index,
+    total,
+    prefer_cached: bool,
+    schedule_date=None,
+):
     print(f"[Send] Sending to '{group.name}' [{index + 1}/{total}]")
+    label_prefix = "Відкладена відправка" if schedule_date else "Ручна відправка"
 
     result = await send_pyrogram_message(
         group.telegram_id,
         message,
         file_data_list if file_data_list else None,
         prefer_cached=prefer_cached,
+        schedule_date=schedule_date,
         sticker_file_ids=sticker_file_ids,
-        queue_label=f"\u0420\u0443\u0447\u043d\u0430 \u0432\u0456\u0434\u043f\u0440\u0430\u0432\u043a\u0430: {group.name}",
+        queue_label=f"{label_prefix}: {group.name}",
     )
 
     success = result["ok"]
@@ -697,11 +740,12 @@ async def _send_to_one_group(
     total,
     prefer_cached: bool = True,
     delay_order: int | None = None,
-    stagger_delay: float = STAGGER_DELAY
+    stagger_delay: float = STAGGER_DELAY,
+    schedule_date=None,
 ):
     if semaphore is None:
         return await _send_to_one_group_inner(
-            group, message, file_data_list, sticker_file_ids, index, total, prefer_cached
+            group, message, file_data_list, sticker_file_ids, index, total, prefer_cached, schedule_date=schedule_date
         )
 
     order = index if delay_order is None else delay_order
@@ -709,7 +753,7 @@ async def _send_to_one_group(
         await asyncio.sleep(order * stagger_delay)
     async with semaphore:
         return await _send_to_one_group_inner(
-            group, message, file_data_list, sticker_file_ids, index, total, prefer_cached
+            group, message, file_data_list, sticker_file_ids, index, total, prefer_cached, schedule_date=schedule_date
         )
 
 
@@ -837,7 +881,7 @@ async def import_url_file(payload: ImportUrlRequest):
         raise HTTPException(status_code=400, detail="Підтримуються тільки http/https посилання")
 
     timeout = httpx.Timeout(60.0, connect=10.0)
-    headers = {"User-Agent": "SchoolManager/2.19"}
+    headers = {"User-Agent": "SchoolManager/2.20"}
 
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
@@ -903,6 +947,7 @@ async def send_message(
     files: List[UploadFile] = File(default=[]),
     stored_files: str = Form("[]"),
     stickers: str = Form("[]"),
+    schedule_date: Optional[str] = Form(None),
     db: Session = Depends(get_db)
 ):
     if not pyrogram_manager.is_connected:
@@ -910,6 +955,8 @@ async def send_message(
             status_code=400,
             detail="Telegram не підключено. Авторизуйтесь у Налаштуваннях."
         )
+
+    parsed_schedule_date = _parse_schedule_date(schedule_date)
 
     try:
         group_ids_list = json.loads(group_ids)
@@ -931,7 +978,7 @@ async def send_message(
 
     total = len(groups)
     start_time = time.time()
-    print(f"[Send] Start: {total} groups, {len(file_data_list)} files, {len(sticker_file_ids)} stickers")
+    print(f"[Send] Start: {total} groups, {len(file_data_list)} files, {len(sticker_file_ids)} stickers, schedule={parsed_schedule_date}")
 
     conversion_temp_dir = None
     try:
@@ -949,13 +996,14 @@ async def send_message(
             for index, group in enumerate(groups):
                 result = await _send_to_one_group(
                     None,
-                        group,
-                        message,
-                        file_data_list,
-                        sticker_file_ids,
-                        index,
-                        total,
-                        prefer_cached=cache_ready
+                    group,
+                    message,
+                    file_data_list,
+                    sticker_file_ids,
+                    index,
+                    total,
+                    prefer_cached=cache_ready,
+                    schedule_date=parsed_schedule_date,
                 )
                 results.append(result)
                 next_index = index + 1
@@ -985,7 +1033,8 @@ async def send_message(
                         total,
                         prefer_cached=cache_ready,
                         delay_order=order,
-                        stagger_delay=stagger_delay
+                        stagger_delay=stagger_delay,
+                        schedule_date=parsed_schedule_date,
                     )
                     for order, group in enumerate(groups[next_index:])
                 ]
@@ -1001,7 +1050,8 @@ async def send_message(
                     sticker_file_ids,
                     index,
                     total,
-                    prefer_cached=True
+                    prefer_cached=True,
+                    schedule_date=parsed_schedule_date,
                 )
                 for index, group in enumerate(groups)
             ]
@@ -1012,16 +1062,27 @@ async def send_message(
         failed_count = total - success_count
 
         level = "INFO" if failed_count == 0 else "WARNING"
-        log_event(
-            level,
-            "Send",
-            f"Відправлено у {success_count} з {total} груп; файлів: {len(file_data_list)}; наліпок: {len(sticker_file_ids)}; час: {elapsed} с"
-        )
+        if parsed_schedule_date:
+            scheduled_label = parsed_schedule_date.strftime("%d.%m.%Y о %H:%M")
+            log_event(
+                level,
+                "Send",
+                f"Заплановано у відкладені Telegram ({scheduled_label}) у {success_count} з {total} груп; файлів: {len(file_data_list)}; наліпок: {len(sticker_file_ids)}; час: {elapsed} с"
+            )
+            response_message = f"Відкладене повідомлення на {scheduled_label} додано у {success_count} з {total} груп"
+        else:
+            log_event(
+                level,
+                "Send",
+                f"Відправлено у {success_count} з {total} груп; файлів: {len(file_data_list)}; наліпок: {len(sticker_file_ids)}; час: {elapsed} с"
+            )
+            response_message = f"Повідомлення відправлено у {success_count} з {total} груп"
 
         return {
-            "message": f"Повідомлення відправлено у {success_count} з {total} груп",
+            "message": response_message,
             "results": results,
-            "elapsed_seconds": elapsed
+            "elapsed_seconds": elapsed,
+            "scheduled_for": parsed_schedule_date.isoformat(timespec="minutes") if parsed_schedule_date else None,
         }
 
     finally:
@@ -1029,3 +1090,264 @@ async def send_message(
             shutil.rmtree(conversion_temp_dir, ignore_errors=True)
         if temp_dir and os.path.exists(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+# ==========================================
+# ЄДИНИЙ СПИСОК ВІДКЛАДЕНИХ ПОВІДОМЛЕНЬ TELEGRAM
+# ==========================================
+
+class ScheduledMessageUpdateRequest(BaseModel):
+    """Запит на перенесення часу або редагування тексту відкладеного повідомлення в Telegram."""
+    schedule_date: str
+    text: Optional[str] = None
+
+
+def _chat_id_for_telegram(raw_chat_id):
+    try:
+        return int(raw_chat_id)
+    except (TypeError, ValueError):
+        return raw_chat_id
+
+
+def _describe_raw_media(media) -> tuple[bool, Optional[str]]:
+    """Визначає тип медіа для сирого повідомлення Pyrogram із GetScheduledHistory."""
+    if not media:
+        return False, None
+    cls_name = type(media).__name__
+    if cls_name == "MessageMediaEmpty":
+        return False, None
+    if cls_name == "MessageMediaPhoto":
+        return True, "photo"
+    if cls_name == "MessageMediaDocument":
+        doc = getattr(media, "document", None)
+        attrs = getattr(doc, "attributes", None) or []
+        for attr in attrs:
+            attr_name = type(attr).__name__
+            if attr_name == "DocumentAttributeSticker":
+                return True, "sticker"
+            if attr_name == "DocumentAttributeVideo":
+                return True, "video"
+            if attr_name == "DocumentAttributeAudio":
+                return True, "audio"
+        return True, "document"
+    if cls_name == "MessageMediaWebPage":
+        return False, None
+    return True, "media"
+
+
+async def _fetch_group_scheduled_messages(client, group: Group) -> list[dict]:
+    """Отримує список відкладених повідомлень для однієї групи Telegram."""
+    chat_id = _chat_id_for_telegram(group.telegram_id)
+    peer = await client.resolve_peer(chat_id)
+    history = await client.invoke(raw.functions.messages.GetScheduledHistory(peer=peer, hash=0))
+    raw_messages = getattr(history, "messages", None) or []
+    items = []
+    for msg in raw_messages:
+        msg_id = getattr(msg, "id", None)
+        msg_date_ts = getattr(msg, "date", None)
+        if msg_id is None or not msg_date_ts:
+            continue
+        has_media, media_type = _describe_raw_media(getattr(msg, "media", None))
+        dt = datetime.fromtimestamp(int(msg_date_ts))
+        items.append({
+            "message_id": int(msg_id),
+            "group_id": group.id,
+            "group_name": group.name,
+            "telegram_id": str(group.telegram_id),
+            "text": getattr(msg, "message", "") or "",
+            "date": dt.isoformat(timespec="minutes"),
+            "timestamp": int(msg_date_ts),
+            "has_media": has_media,
+            "media_type": media_type,
+        })
+    return items
+
+
+@router.get("/scheduled")
+async def list_telegram_scheduled_messages(
+    group_id: Optional[int] = Query(None),
+    category_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Повертає єдиний список усіх відкладених повідомлень Telegram по групах."""
+    if not pyrogram_manager.is_connected:
+        return {
+            "connected": False,
+            "items": [],
+            "checked_groups": 0,
+            "errors_count": 0,
+            "message": "Telegram не підключено. Авторизуйтесь у Налаштуваннях.",
+        }
+
+    query = db.query(Group)
+    if group_id is not None:
+        query = query.filter(Group.id == group_id)
+    elif category_id is not None:
+        if category_id == 0:
+            query = query.filter(Group.category_id.is_(None))
+        else:
+            query = query.filter(Group.category_id == category_id)
+    groups = query.order_by(Group.name.asc()).all()
+
+    # Зв'язуємо відкладені повідомлення з авторозсилками, щоб користувач бачив їх походження
+    auto_links = {}
+    for am in db.query(AutoMessage).filter(AutoMessage.scheduled_message_id.isnot(None)).all():
+        auto_links[(am.group_id, int(am.scheduled_message_id))] = am.id
+
+    client = pyrogram_manager.client
+    semaphore = asyncio.Semaphore(4)
+    errors_count = 0
+    flood_limited = False
+
+    async def inspect_one(group: Group, index: int):
+        nonlocal errors_count, flood_limited
+        if flood_limited:
+            return []
+        async with semaphore:
+            if flood_limited:
+                return []
+            if index > 0:
+                await asyncio.sleep(0.04)
+            try:
+                return await _fetch_group_scheduled_messages(client, group)
+            except FloodWait as error:
+                flood_limited = True
+                errors_count += 1
+                log_event("WARNING", "Scheduled", f"Telegram FloodWait ({error.value} с) під час читання відкладених")
+                return []
+            except Exception:
+                errors_count += 1
+                return []
+
+    batches = await asyncio.gather(*[inspect_one(group, idx) for idx, group in enumerate(groups)])
+    items = []
+    for batch in batches:
+        for item in batch:
+            item["auto_message_id"] = auto_links.get((item["group_id"], item["message_id"]))
+            items.append(item)
+
+    items.sort(key=lambda entry: (entry.get("timestamp", 0), entry.get("group_name", ""), entry.get("message_id", 0)))
+
+    return {
+        "connected": True,
+        "items": items,
+        "checked_groups": len(groups),
+        "errors_count": errors_count,
+        "partial": flood_limited,
+    }
+
+
+@router.put("/scheduled/{group_id}/{message_id}")
+async def update_telegram_scheduled_message(
+    group_id: int,
+    message_id: int,
+    payload: ScheduledMessageUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    """Переносить дату/час (та за потреби текст) відкладеного повідомлення прямо в Telegram."""
+    if not pyrogram_manager.is_connected:
+        raise HTTPException(status_code=400, detail="Telegram не підключено. Авторизуйтесь у Налаштуваннях.")
+
+    group = db.query(Group).filter(Group.id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Групу не знайдено")
+
+    parsed_schedule_date = _parse_schedule_date(payload.schedule_date)
+    if not parsed_schedule_date:
+        raise HTTPException(status_code=400, detail="Вкажіть нову дату та час відкладеного повідомлення")
+
+    client = pyrogram_manager.client
+    chat_id = _chat_id_for_telegram(group.telegram_id)
+    try:
+        peer = await client.resolve_peer(chat_id)
+    except Exception:
+        await pyrogram_manager.warm_dialogs_now(limit=1000, min_interval=10)
+        try:
+            peer = await client.resolve_peer(chat_id)
+        except Exception as error:
+            raise HTTPException(status_code=404, detail=f"Не вдалося знайти чат групи в Telegram: {_error_text(error)}") from error
+
+    edit_kwargs = {
+        "peer": peer,
+        "id": int(message_id),
+        "schedule_date": int(parsed_schedule_date.timestamp()),
+    }
+    if payload.text is not None:
+        edit_kwargs["message"] = payload.text
+
+    try:
+        await client.invoke(raw.functions.messages.EditMessage(**edit_kwargs))
+    except RPCError as error:
+        if "MESSAGE_NOT_MODIFIED" not in str(error).upper():
+            raise HTTPException(status_code=502, detail=_error_text(error)) from error
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=_error_text(error)) from error
+
+    # Якщо це повідомлення належало авторозсилці — синхронізуємо час і текст у локальній БД
+    linked = db.query(AutoMessage).filter(
+        AutoMessage.group_id == group.id,
+        AutoMessage.scheduled_message_id == int(message_id),
+    ).first()
+    if linked:
+        iso_target = parsed_schedule_date.isoformat(timespec="minutes")
+        linked.scheduled_target_at = iso_target
+        linked.last_scheduled_for = iso_target
+        if payload.text is not None and payload.text.strip():
+            linked.message = payload.text.strip()
+        db.commit()
+
+    log_event(
+        "INFO",
+        "Scheduled",
+        f"Відкладене повідомлення #{message_id} у '{group.name}' перенесено на {parsed_schedule_date.strftime('%d.%m.%Y %H:%M')}",
+    )
+    return {
+        "ok": True,
+        "message": f"Перенесено на {parsed_schedule_date.strftime('%d.%m.%Y о %H:%M')}",
+        "date": parsed_schedule_date.isoformat(timespec="minutes"),
+        "timestamp": int(parsed_schedule_date.timestamp()),
+    }
+
+
+@router.delete("/scheduled/{group_id}/{message_id}")
+async def delete_telegram_scheduled_message(
+    group_id: int,
+    message_id: int,
+    db: Session = Depends(get_db),
+):
+    """Видаляє відкладене повідомлення з Telegram та очищує прив'язку в БД, якщо вона була."""
+    if not pyrogram_manager.is_connected:
+        raise HTTPException(status_code=400, detail="Telegram не підключено. Авторизуйтесь у Налаштуваннях.")
+
+    group = db.query(Group).filter(Group.id == group_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Групу не знайдено")
+
+    client = pyrogram_manager.client
+    chat_id = _chat_id_for_telegram(group.telegram_id)
+    try:
+        peer = await client.resolve_peer(chat_id)
+    except Exception:
+        await pyrogram_manager.warm_dialogs_now(limit=1000, min_interval=10)
+        try:
+            peer = await client.resolve_peer(chat_id)
+        except Exception as error:
+            raise HTTPException(status_code=404, detail=f"Не вдалося знайти чат групи в Telegram: {_error_text(error)}") from error
+
+    try:
+        await client.invoke(raw.functions.messages.DeleteScheduledMessages(peer=peer, id=[int(message_id)]))
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=_error_text(error)) from error
+
+    linked = db.query(AutoMessage).filter(
+        AutoMessage.group_id == group.id,
+        AutoMessage.scheduled_message_id == int(message_id),
+    ).first()
+    if linked:
+        linked.scheduled_message_id = None
+        linked.scheduled_target_at = None
+        linked.last_scheduled_for = None
+        db.commit()
+
+    log_event("INFO", "Scheduled", f"Видалено відкладене повідомлення #{message_id} у '{group.name}'")
+    return {"ok": True, "message": "Відкладене повідомлення видалено з Telegram"}

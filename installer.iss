@@ -1,6 +1,6 @@
 [Setup]
 AppName=School Manager
-AppVersion=2.19
+AppVersion=2.20
 DefaultDirName={autopf}\SchoolManager
 DefaultGroupName=School Manager
 UninstallDisplayIcon={app}\SchoolManager.exe

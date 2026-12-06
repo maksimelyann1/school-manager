@@ -16,6 +16,7 @@ function MessageComposer({
     disabled = false,
     onAlert,
     label,
+    headerTitle,
     placeholder,
     rows = 5,
     editorRef,
@@ -105,46 +106,108 @@ function MessageComposer({
     const hasDrag = Boolean(dragHandlers)
     const hasFiles = existingFiles.length > 0 || files.length > 0
     const hasStickers = selectedStickers.length > 0
+    const hasToolbar = allowFormatting || allowMagic || allowEmoji || allowStickers || toolbarEnd
 
-    return (
-        <div className={`message-composer ${className}`}>
-            {(label || allowFiles) && (
-                <div className="message-composer-head">
-                    {label && <label className="form-label message-composer-label">{label}</label>}
-                    {allowFiles && (
-                        <div className="composer-toolbar-files" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <button
-                                type="button"
-                                className="btn btn-secondary btn-sm composer-file-btn"
-                                onClick={() => activeFileInputRef.current?.click()}
-                                disabled={disabled}
-                            >
-                                + Додати файли
-                            </button>
-                            {pasteFromClipboard && (
-                                <button
-                                    type="button"
-                                    className="btn btn-secondary btn-sm composer-file-btn"
-                                    onClick={handlePasteFromClipboard}
-                                    disabled={disabled}
-                                >
-                                    Вставити з буфера
-                                </button>
-                            )}
-                            <input
-                                ref={activeFileInputRef}
-                                type="file"
-                                multiple
-                                style={{ display: 'none' }}
-                                onChange={handleFileSelect}
-                            />
-                        </div>
+    const renderFileControls = () => allowFiles && (
+        <div className="composer-toolbar-files" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button
+                type="button"
+                className="btn btn-secondary btn-sm composer-file-btn"
+                onClick={() => activeFileInputRef.current?.click()}
+                disabled={disabled}
+            >
+                + Додати файли
+            </button>
+            {pasteFromClipboard && (
+                <button
+                    type="button"
+                    className="btn btn-secondary btn-sm composer-file-btn"
+                    onClick={handlePasteFromClipboard}
+                    disabled={disabled}
+                >
+                    Вставити з буфера
+                </button>
+            )}
+            <input
+                ref={activeFileInputRef}
+                type="file"
+                multiple
+                style={{ display: 'none' }}
+                onChange={handleFileSelect}
+            />
+        </div>
+    )
+
+    const renderActionButtons = () => (
+        <div className="message-composer-actions">
+            {allowMagic && (
+                <MagicTextButton
+                    value={value}
+                    setValue={updateValue}
+                    context={context}
+                    onAlert={onAlert}
+                    disabled={disabled}
+                />
+            )}
+            {allowEmoji && (
+                <div className="emoji-picker-wrap">
+                    <button
+                        ref={emojiButtonRef}
+                        className="emoji-trigger-btn"
+                        onClick={() => {
+                            setShowEmoji(prev => !prev)
+                            setShowStickers(false)
+                        }}
+                        title="Додати смайлик"
+                        type="button"
+                        style={{ fontSize: '1.25rem', opacity: 1, padding: '2px 4px' }}
+                    >
+                        😊
+                    </button>
+                    {showEmoji && (
+                        <EmojiPicker
+                            anchorRef={emojiButtonRef}
+                            onSelect={handleEmojiSelect}
+                            onClose={() => setShowEmoji(false)}
+                        />
                     )}
                 </div>
             )}
+            {allowStickers && (
+                <div className="sticker-picker-wrap">
+                    <button
+                        ref={stickerButtonRef}
+                        className="emoji-trigger-btn"
+                        onClick={() => {
+                            setShowStickers(prev => !prev)
+                            setShowEmoji(false)
+                        }}
+                        title="Додати наліпку"
+                        type="button"
+                        style={{ opacity: 1, padding: '2px 4px' }}
+                    >
+                        <StickerIcon />
+                    </button>
+                    {showStickers && (
+                        <StickerPicker
+                            anchorRef={stickerButtonRef}
+                            onSelect={onAddSticker}
+                            onClose={() => setShowStickers(false)}
+                        />
+                    )}
+                </div>
+            )}
+            {toolbarEnd}
+        </div>
+    )
 
-            {(allowFormatting || allowMagic || allowEmoji || allowStickers || toolbarEnd) && (
-                <div className="message-composer-toolbar">
+    return (
+        <div className={`message-composer ${className}`}>
+            {headerTitle ? (
+                /* Об'єднаний компактний рядок: заголовок + кнопки файлів + форматування + Magic/емодзі/наліпки */
+                <div className="message-composer-unified-bar">
+                    <h3 className="card-title message-composer-inline-title">{headerTitle}</h3>
+                    {renderFileControls()}
                     {allowFormatting && (
                         <div className="composer-toolbar-format">
                             <TelegramTextToolbar
@@ -154,67 +217,32 @@ function MessageComposer({
                             />
                         </div>
                     )}
-                    <div className="message-composer-actions">
-                        {allowMagic && (
-                            <MagicTextButton
-                                value={value}
-                                setValue={updateValue}
-                                context={context}
-                                onAlert={onAlert}
-                                disabled={disabled}
-                            />
-                        )}
-                        {allowEmoji && (
-                            <div className="emoji-picker-wrap">
-                                <button
-                                    ref={emojiButtonRef}
-                                    className="emoji-trigger-btn"
-                                    onClick={() => {
-                                        setShowEmoji(prev => !prev)
-                                        setShowStickers(false)
-                                    }}
-                                    title="Додати смайлик"
-                                    type="button"
-                                    style={{ fontSize: '1.25rem', opacity: 1, padding: '2px 4px' }}
-                                >
-                                    😊
-                                </button>
-                                {showEmoji && (
-                                    <EmojiPicker
-                                        anchorRef={emojiButtonRef}
-                                        onSelect={handleEmojiSelect}
-                                        onClose={() => setShowEmoji(false)}
-                                    />
-                                )}
-                            </div>
-                        )}
-                        {allowStickers && (
-                            <div className="sticker-picker-wrap">
-                                <button
-                                    ref={stickerButtonRef}
-                                    className="emoji-trigger-btn"
-                                    onClick={() => {
-                                        setShowStickers(prev => !prev)
-                                        setShowEmoji(false)
-                                    }}
-                                    title="Додати наліпку"
-                                    type="button"
-                                    style={{ opacity: 1, padding: '2px 4px' }}
-                                >
-                                    <StickerIcon />
-                                </button>
-                                {showStickers && (
-                                    <StickerPicker
-                                        anchorRef={stickerButtonRef}
-                                        onSelect={onAddSticker}
-                                        onClose={() => setShowStickers(false)}
-                                    />
-                                )}
-                            </div>
-                        )}
-                        {toolbarEnd}
-                    </div>
+                    {hasToolbar && renderActionButtons()}
                 </div>
+            ) : (
+                <>
+                    {(label || allowFiles) && (
+                        <div className="message-composer-head">
+                            {label && <label className="form-label message-composer-label">{label}</label>}
+                            {renderFileControls()}
+                        </div>
+                    )}
+
+                    {hasToolbar && (
+                        <div className="message-composer-toolbar">
+                            {allowFormatting && (
+                                <div className="composer-toolbar-format">
+                                    <TelegramTextToolbar
+                                        textareaRef={activeEditorRef}
+                                        value={value}
+                                        setValue={updateValue}
+                                    />
+                                </div>
+                            )}
+                            {renderActionButtons()}
+                        </div>
+                    )}
+                </>
             )}
 
             {beforeEditor}

@@ -77,7 +77,11 @@ function Settings() {
     const logikaCardRef = useRef(null)
     
     // Резервне копіювання
+    const [isDownloadingBackup, setIsDownloadingBackup] = useState(false)
+    const [isInspectingBackup, setIsInspectingBackup] = useState(false)
     const [isRestoring, setIsRestoring] = useState(false)
+    const [backupSummary, setBackupSummary] = useState(null)
+    const [pendingRestore, setPendingRestore] = useState(null) // { file, info }
     const [isSavingDiagnosticLog, setIsSavingDiagnosticLog] = useState(false)
 
     // Pyrogram авторизація
@@ -853,10 +857,60 @@ function Settings() {
     }
 
     // === Резервне копіювання ===
-    const downloadBackup = () => {
-        // Відкриваємо ендпоінт у новій вкладці — браузер автоматично завантажить файл
-        window.open(`${API_URL}/system/backup`, '_blank')
-        setAlert({ type: 'success', text: '✅ Резервну копію завантажується...' })
+    const fetchBackupSummary = async () => {
+        try {
+            const response = await fetch(`${API_URL}/system/backup/summary`)
+            if (!response.ok) return
+            const data = await response.json()
+            if (data?.ok) setBackupSummary(data)
+        } catch (_) {}
+    }
+
+    useEffect(() => {
+        fetchBackupSummary()
+    }, [])
+
+    const downloadBackup = async () => {
+        setIsDownloadingBackup(true)
+        try {
+            const response = await fetch(`${API_URL}/system/backup?format=zip`)
+            if (!response.ok) {
+                const data = await response.json().catch(() => ({}))
+                throw new Error(data.detail || data.error || 'Не вдалося створити резервну копію')
+            }
+
+            const blob = await response.blob()
+            const filename = filenameFromDisposition(
+                response.headers.get('content-disposition'),
+                `school_manager_backup_${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.zip`
+            )
+
+            const desktopApi = window.pywebview?.api
+            if (desktopApi?.save_file_dialog) {
+                const base64Payload = await blobToBase64(blob)
+                const saveResult = await desktopApi.save_file_dialog(filename, base64Payload)
+                if (saveResult?.cancelled) return
+                if (!saveResult?.saved) {
+                    throw new Error(saveResult?.error || 'Не вдалося зберегти файл бекапу')
+                }
+                setAlert({ type: 'success', text: `Повну резервну копію збережено: ${filename}` })
+                return
+            }
+
+            const url = URL.createObjectURL(blob)
+            const link = document.createElement('a')
+            link.href = url
+            link.download = filename
+            document.body.appendChild(link)
+            link.click()
+            link.remove()
+            URL.revokeObjectURL(url)
+            setAlert({ type: 'success', text: `Повну резервну копію завантажено: ${filename}` })
+        } catch (error) {
+            logError('Помилка створення резервної копії', error)
+        } finally {
+            setIsDownloadingBackup(false)
+        }
     }
 
     const filenameFromDisposition = (header, fallback) => {
@@ -918,37 +972,57 @@ function Settings() {
     }
 
     const handleRestoreFile = async (e) => {
-        const file = e.target.files[0]
+        const file = e.target.files?.[0]
+        e.target.value = ''
         if (!file) return
-        if (!file.name.endsWith('.db')) {
-            setAlert({ type: 'error', text: 'Оберіть файл з розширенням .db' })
+        const lower = file.name.toLowerCase()
+        if (!lower.endsWith('.zip') && !lower.endsWith('.db')) {
+            setAlert({ type: 'error', text: 'Оберіть файл резервної копії (.zip або .db)' })
             return
         }
-        if (!confirm(`Відновити базу з файлу "${file.name}"? Поточні дані будуть замінені. Автоматичний бекап створиться. Продовжити?`)) {
-            e.target.value = ''
-            return
-        }
-        setIsRestoring(true)
+        setIsInspectingBackup(true)
         try {
             const formData = new FormData()
             formData.append('file', file)
+            const res = await fetch(`${API_URL}/system/backup/inspect`, {
+                method: 'POST',
+                body: formData
+            })
+            const data = await res.json().catch(() => ({}))
+            if (!res.ok || !data.ok) {
+                throw new Error(data.detail || data.error || 'Файл резервної копії пошкоджений або некоректний')
+            }
+            setPendingRestore({ file, info: data })
+        } catch (err) {
+            logError('Помилка перевірки резервної копії', err)
+        } finally {
+            setIsInspectingBackup(false)
+        }
+    }
+
+    const confirmRestoreBackup = async () => {
+        if (!pendingRestore?.file) return
+        setIsRestoring(true)
+        try {
+            const formData = new FormData()
+            formData.append('file', pendingRestore.file)
             const res = await fetch(`${API_URL}/system/restore`, {
                 method: 'POST',
                 body: formData
             })
-            const data = await res.json()
-            if (data.ok) {
-                setAlert({ type: 'success', text: '✅ ' + data.message })
-                // Перезавантажуємо дані після відновлення
-                fetchData()
+            const data = await res.json().catch(() => ({}))
+            if (res.ok && data.ok) {
+                setPendingRestore(null)
+                const safetyNote = data.safety_backup ? ` Страхову копію збережено як ${data.safety_backup}.` : ''
+                setAlert({ type: 'success', text: `${data.message}${safetyNote}` })
+                await Promise.all([fetchData(), fetchBackupSummary()])
             } else {
-                setAlert({ type: 'error', text: data.error || 'Помилка відновлення' })
+                setAlert({ type: 'error', text: data.detail || data.error || 'Помилка відновлення' })
             }
         } catch (err) {
             logError('Помилка відновлення', err)
         } finally {
             setIsRestoring(false)
-            e.target.value = ''
         }
     }
 
@@ -2114,26 +2188,45 @@ function Settings() {
 
             {/* === Резервне копіювання === */}
             <div className="card">
-                <h3 className="card-title" style={{ marginBottom: '12px' }}>💾 Резервне копіювання</h3>
-                <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: '20px' }}>
-                    Збережіть або відновіть всі ваші дані (групи, автоповідомлення, шаблони, налаштування Telegram).
-                    Перед відновленням автоматично створюється бекап поточної БД.
+                <h3 className="card-title" style={{ marginBottom: '10px' }}>💾 Резервна копія в один клік</h3>
+                <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', marginBottom: '14px' }}>
+                    Експортуйте повний архів (.zip) з усіма групами, категоріями, шаблонами, автоповідомленнями,
+                    налаштуваннями звітів, планувальником та прикріпленими файлами — для швидкого перенесення на інший ПК або перед перевстановленням Windows.
+                    Перед відновленням програма автоматично створює страховий бекап поточних даних.
                 </p>
-                <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', alignItems: 'center' }}>
+
+                {backupSummary?.counts && (
+                    <div className="backup-summary-pills">
+                        <span>Груп: <strong>{backupSummary.counts.groups}</strong></span>
+                        <span>Категорій: <strong>{backupSummary.counts.categories}</strong></span>
+                        <span>Шаблонів: <strong>{backupSummary.counts.templates}</strong></span>
+                        <span>Розсилок: <strong>{backupSummary.counts.auto_messages}</strong></span>
+                        <span>Уроків: <strong>{backupSummary.counts.lessons}</strong></span>
+                        <span>Файлів: <strong>{backupSummary.attached_files || 0}</strong></span>
+                        <span>≈ <strong>{backupSummary.estimated_mb} MB</strong></span>
+                    </div>
+                )}
+
+                <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
                     {/* Кнопка ЕКСПОРТУ */}
-                    <button className="btn btn-success" onClick={downloadBackup}>
-                        ⬇️ Завантажити резервну копію
+                    <button
+                        type="button"
+                        className="btn btn-success"
+                        onClick={downloadBackup}
+                        disabled={isDownloadingBackup || isRestoring}
+                    >
+                        {isDownloadingBackup ? 'Формую архів…' : '⬇️ Експорт бекапу (.zip)'}
                     </button>
 
                     {/* Кнопка ІМПОРТУ (прихований input[file]) */}
-                    <label className="btn btn-secondary" style={{ cursor: 'pointer' }}>
-                        {isRestoring ? 'Відновлення...' : '⬆️ Відновити з резервної копії'}
+                    <label className="btn btn-secondary" style={{ cursor: isRestoring || isInspectingBackup ? 'not-allowed' : 'pointer' }}>
+                        {isInspectingBackup ? 'Перевіряю файл…' : isRestoring ? 'Відновлення…' : '⬆️ Відновити з файлу'}
                         <input
                             type="file"
-                            accept=".db"
+                            accept=".zip,.db"
                             style={{ display: 'none' }}
                             onChange={handleRestoreFile}
-                            disabled={isRestoring}
+                            disabled={isRestoring || isInspectingBackup}
                         />
                     </label>
                     <button
@@ -2147,6 +2240,76 @@ function Settings() {
                     </button>
                 </div>
             </div>
+
+            {/* Модальне вікно підтвердження відновлення з попереднім переглядом складу бекапу */}
+            {pendingRestore && (
+                <div className="modal-overlay" onClick={() => !isRestoring && setPendingRestore(null)}>
+                    <div
+                        className="modal broadcast-detail-modal"
+                        style={{ maxWidth: '520px' }}
+                        role="dialog"
+                        aria-modal="true"
+                        onClick={(event) => event.stopPropagation()}
+                    >
+                        <div className="broadcast-modal-header">
+                            <div className="broadcast-modal-heading-col">
+                                <h3 className="broadcast-modal-title">Відновлення з резервної копії</h3>
+                                <p className="parents-muted" style={{ margin: '6px 0 0' }}>
+                                    Файл: <strong>{pendingRestore.info.filename}</strong>
+                                    {pendingRestore.info.app_version ? ` · v${pendingRestore.info.app_version}` : ''}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                className="broadcast-modal-close"
+                                onClick={() => !isRestoring && setPendingRestore(null)}
+                                disabled={isRestoring}
+                                aria-label="Закрити"
+                            >
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                                    <path d="M18 6 6 18M6 6l12 12" />
+                                </svg>
+                            </button>
+                        </div>
+
+                        <div className="backup-summary-pills" style={{ marginBottom: '12px' }}>
+                            <span>Груп: <strong>{pendingRestore.info.counts?.groups ?? 0}</strong></span>
+                            <span>Категорій: <strong>{pendingRestore.info.counts?.categories ?? 0}</strong></span>
+                            <span>Шаблонів: <strong>{pendingRestore.info.counts?.templates ?? 0}</strong></span>
+                            <span>Розсилок: <strong>{pendingRestore.info.counts?.auto_messages ?? 0}</strong></span>
+                            <span>Уроків: <strong>{pendingRestore.info.counts?.lessons ?? 0}</strong></span>
+                            <span>Файлів: <strong>{pendingRestore.info.attached_files ?? 0}</strong></span>
+                        </div>
+
+                        <div className="parents-makeup-preview-hint">
+                            Поточні дані будуть замінені вмістом цієї резервної копії.
+                            Перед цим програма автоматично збереже страховий бекап поточної бази у папці <code>backups/</code>.
+                        </div>
+
+                        <div className="broadcast-modal-footer">
+                            <div />
+                            <div className="broadcast-modal-actions-right">
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    onClick={() => setPendingRestore(null)}
+                                    disabled={isRestoring}
+                                >
+                                    Скасувати
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    onClick={confirmRestoreBackup}
+                                    disabled={isRestoring}
+                                >
+                                    {isRestoring ? 'Відновлюю…' : 'Так, відновити'}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
 
             <div className="card">
                 <h3 className="card-title" style={{ marginBottom: '12px' }}>Кеш програми</h3>

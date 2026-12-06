@@ -9,8 +9,12 @@ import RefreshButton from '../components/RefreshButton'
 import ReportResendDialog from '../components/ReportResendDialog'
 import LessonContextMenu from '../components/LessonContextMenu'
 import { useToast } from '../components/ToastProvider'
+import { clearDraft, readDraft, writeDraft } from '../utils/draftStorage'
 import { getSearchVariations } from '../utils/search'
 import { API_URL } from '../api/client'
+
+const PARENTS_ABSENTS_DRAFT_KEY = 'parents_report_absents'
+const PARENTS_PROMPT_DRAFT_KEY = 'parents_report_prompt'
 
 
 const TABS = [
@@ -77,6 +81,16 @@ function PostponeIcon() {
             <path d="M8 3.5v3.2M16 3.5v3.2M4.25 9.25h15.5" />
             <path d="M8.5 14h6.8" />
             <path d="m12.9 11.6 2.4 2.4-2.4 2.4" />
+        </svg>
+    )
+}
+
+function MakeupIcon() {
+    return (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="3.5" />
+            <path d="M19 8v6M16 11h6" />
         </svg>
     )
 }
@@ -261,7 +275,13 @@ function ParentsReport() {
     const [loading, setLoading] = useState(true)
     const [busy, setBusy] = useState('')
     const [sendingReportIds, setSendingReportIds] = useState(() => new Set())
-    const [absentsByLesson, setAbsentsByLesson] = useState({})
+    const [absentsByLesson, setAbsentsByLesson] = useState(() => readDraft(PARENTS_ABSENTS_DRAFT_KEY) || {})
+    // Додаткові учні на відпрацювання (були лише на частині уроку)
+    const [extraMakeupByLesson, setExtraMakeupByLesson] = useState({})
+    const [expandedMakeupKeys, setExpandedMakeupKeys] = useState(() => new Set())
+    const [makeupModal, setMakeupModal] = useState(null) // { lesson, value }
+    const [savingMakeupKey, setSavingMakeupKey] = useState('')
+    const [promptDraftRestored, setPromptDraftRestored] = useState(false)
     const [postponeModal, setPostponeModal] = useState(null)
     const [scheduleMenu, setScheduleMenu] = useState(null)
     const [resendRun, setResendRun] = useState(null)
@@ -428,12 +448,18 @@ function ParentsReport() {
                     showError(syncError.message || 'Не вдалося оновити базу звітів')
                 }
             }
-            setSettings(settingsData)
+            const savedPromptDraft = readDraft(PARENTS_PROMPT_DRAFT_KEY)
+            if (typeof savedPromptDraft === 'string' && savedPromptDraft.trim() && savedPromptDraft !== (settingsData?.prompt_template || '')) {
+                setSettings({ ...settingsData, prompt_template: savedPromptDraft })
+                setPromptDraftRestored(true)
+            } else {
+                setSettings(settingsData)
+                setPromptDraftRestored(false)
+            }
             setPending(nextPendingData.pending_lessons || [])
             setWorkbook(nextWorkbookData || { schedule: [], courses: [], sheet_names: [] })
             setGroups(groupsData || [])
             setRuns(nextRunsData || [])
-            setAbsentsByLesson({})
         } catch (error) {
             showError(error.message || 'Не вдалося завантажити звіти')
         } finally {
@@ -452,8 +478,30 @@ function ParentsReport() {
         setRuns(runsData || [])
     }
 
+    // Автозбереження чернетки вручну введених відсутніх
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            const nonEmpty = Object.fromEntries(
+                Object.entries(absentsByLesson || {}).filter(([, val]) => typeof val === 'string' && val.trim())
+            )
+            if (Object.keys(nonEmpty).length > 0) {
+                writeDraft(PARENTS_ABSENTS_DRAFT_KEY, nonEmpty)
+            } else {
+                clearDraft(PARENTS_ABSENTS_DRAFT_KEY)
+            }
+        }, 300)
+        return () => clearTimeout(timer)
+    }, [absentsByLesson])
+
     const updateSetting = (key, value) => {
         setSettings(prev => ({ ...(prev || {}), [key]: value }))
+        if (key === 'prompt_template') {
+            if (String(value || '').trim()) {
+                writeDraft(PARENTS_PROMPT_DRAFT_KEY, String(value))
+            } else {
+                clearDraft(PARENTS_PROMPT_DRAFT_KEY)
+            }
+        }
     }
 
     const saveSettings = async () => {
@@ -473,6 +521,8 @@ function ParentsReport() {
                 method: 'PUT',
                 body: JSON.stringify(payload)
             })
+            clearDraft(PARENTS_PROMPT_DRAFT_KEY)
+            setPromptDraftRestored(false)
             setSettings(data)
             showSuccess('Налаштування звітів збережено')
         } catch (error) {
@@ -490,6 +540,8 @@ function ParentsReport() {
                 method: 'POST',
                 body: JSON.stringify({})
             })
+            clearDraft(PARENTS_PROMPT_DRAFT_KEY)
+            setPromptDraftRestored(false)
             setSettings(data)
             showSuccess('Інструкції промта повернуто до стандартних')
         } catch (error) {
@@ -497,6 +549,52 @@ function ParentsReport() {
         } finally {
             setBusy('')
         }
+    }
+
+    // Збереження додаткових учнів на відпрацювання (щоб автозвіт або ручний звіт їх підхопив)
+    const saveExtraMakeupStudents = async (lesson, value, lessonDateOverride = null) => {
+        const key = lesson.lesson_run_date ? pendingKey(lesson) : `schedule:${lesson.id}`
+        setSavingMakeupKey(key)
+        try {
+            const updated = await requestJson(`${API_URL}/parents-report/schedule/${lesson.id}/extra-makeup`, {
+                method: 'PATCH',
+                body: JSON.stringify({
+                    extra_makeup_students: value || '',
+                    ...(lessonDateOverride || lesson.lesson_run_date
+                        ? { lesson_date: lessonDateOverride || lesson.lesson_run_date }
+                        : {}),
+                })
+            })
+            setWorkbook(prev => ({
+                ...prev,
+                schedule: (prev.schedule || []).map(item => item.id === lesson.id ? updated : item)
+            }))
+            setPending(prev => prev.map(item => item.id === lesson.id
+                ? { ...item, extra_makeup_students: updated.extra_makeup_students || '' }
+                : item))
+            setExtraMakeupByLesson(prev => {
+                const next = { ...prev }
+                delete next[key]
+                return next
+            })
+            setMakeupModal(null)
+            showSuccess(updated.extra_makeup_students
+                ? `На відпрацювання додано: ${updated.extra_makeup_students}`
+                : 'Список додаткових учнів на відпрацювання очищено')
+        } catch (error) {
+            showError(error.message || 'Не вдалося зберегти учнів на відпрацювання')
+        } finally {
+            setSavingMakeupKey('')
+        }
+    }
+
+    const toggleMakeupInput = (key) => {
+        setExpandedMakeupKeys(prev => {
+            const next = new Set(prev)
+            if (next.has(key)) next.delete(key)
+            else next.add(key)
+            return next
+        })
     }
 
     const syncLogikaSchedule = async () => {
@@ -872,6 +970,9 @@ function ParentsReport() {
         }
         try {
             const currentAbsents = absentsByLesson[key] ?? null
+            const currentExtraMakeup = extraMakeupByLesson[key] !== undefined
+                ? extraMakeupByLesson[key]
+                : (lesson.extra_makeup_students || null)
             await requestJson(`${API_URL}/parents-report/send`, {
                 method: 'POST',
                 body: JSON.stringify({
@@ -879,11 +980,17 @@ function ParentsReport() {
                     lesson_date: lesson.lesson_run_date,
                     review_run_id: lesson.review_run_id,
                     absents: currentAbsents,
+                    extra_makeup_students: currentExtraMakeup,
                     test: settings?.test_mode
                 })
             })
             await refreshReports()
             setAbsentsByLesson(prev => {
+                const next = { ...prev }
+                delete next[key]
+                return next
+            })
+            setExtraMakeupByLesson(prev => {
                 const next = { ...prev }
                 delete next[key]
                 return next
@@ -1068,6 +1175,16 @@ function ParentsReport() {
                     <strong>{lesson.group_name || '-'}</strong>
                     {renderLessonBadges(lesson)}
                     <span>{lesson.telegram_group_name || 'TG не вибрано'}</span>
+                    <button
+                        type="button"
+                        className={`parents-makeup-chip-btn ${lesson.extra_makeup_students ? 'has-students' : ''}`}
+                        onClick={() => setMakeupModal({ lesson, value: lesson.extra_makeup_students || '' })}
+                        title="Додати учнів на відпрацювання (були лише на частині уроку), щоб автозвіт запросив їх раніше"
+                    >
+                        {lesson.extra_makeup_students
+                            ? `❗️ На відпрацювання: ${lesson.extra_makeup_students}`
+                            : '+ На відпрацювання'}
+                    </button>
                 </div>
             )
         }
@@ -1402,6 +1519,12 @@ function ParentsReport() {
                                 const key = pendingKey(lesson)
                                 const isSending = sendingReportIds.has(key)
                                 const sendBlockedReason = getSendBlockedReason(lesson, isSending)
+                                const currentMakeupValue = extraMakeupByLesson[key] ?? lesson.extra_makeup_students ?? ''
+                                const makeupNamesCount = currentMakeupValue
+                                    .split(/[,;\n]+/)
+                                    .map(name => name.trim())
+                                    .filter(Boolean).length
+                                const isMakeupOpen = expandedMakeupKeys.has(key) || makeupNamesCount > 0
                                 return (
                                     <article key={key} id={`report-lesson-${lesson.id}-${lesson.lesson_run_date}`} tabIndex={-1}
                                         className={`parents-report-item ${String(lesson.id) === focusedLesson ? 'notification-target' : ''}`}>
@@ -1444,6 +1567,21 @@ function ParentsReport() {
                                                 />
                                                 <button
                                                     type="button"
+                                                    className={`btn parents-makeup-button ${makeupNamesCount > 0 ? 'parents-makeup-toggle-active' : 'btn-secondary'}`}
+                                                    onClick={() => toggleMakeupInput(key)}
+                                                    disabled={isSending}
+                                                    aria-expanded={isMakeupOpen}
+                                                    title="Дописати учнів, яких потрібно додатково запросити раніше на відпрацювання"
+                                                >
+                                                    <MakeupIcon />
+                                                    <span>
+                                                        {makeupNamesCount > 0
+                                                            ? `На відпрацювання (${makeupNamesCount})`
+                                                            : 'На відпрацювання'}
+                                                    </span>
+                                                </button>
+                                                <button
+                                                    type="button"
                                                     className={`btn btn-primary parents-send-button ${isSending ? 'is-loading' : ''}`}
                                                     onClick={() => sendReport(lesson)}
                                                     disabled={!!sendBlockedReason}
@@ -1467,18 +1605,65 @@ function ParentsReport() {
                                                     <span>Перенести</span>
                                                 </button>
                                             </div>
-                                            {(lesson.logika_group_id || lesson.logika_schedule_id) && <div className="parents-manual-tools">
-                                                <button type="button" className="btn btn-secondary btn-sm"
-                                                    disabled={!!busy || isSending || !!lesson.delivery_status}
-                                                    onClick={() => previewManualReport(lesson)}>Звірити з Logika</button>
-                                                <span className="parents-muted">{absentsByLesson[key] === undefined
-                                                    ? 'Відсутні — з Logika перед відправкою'
-                                                    : 'Відсутні — введені вручну'}</span>
-                                                {absentsByLesson[key] !== undefined && <button type="button" className="btn btn-secondary btn-sm"
-                                                    disabled={isSending} onClick={() => setAbsentsByLesson(prev => {
-                                                        const next = { ...prev }; delete next[key]; return next
-                                                    })}>Брати з Logika</button>}
-                                            </div>}
+                                            {(lesson.logika_group_id || lesson.logika_schedule_id) && (
+                                                <div className="parents-manual-tools">
+                                                    <button type="button" className="btn btn-secondary btn-sm"
+                                                        disabled={!!busy || isSending || !!lesson.delivery_status}
+                                                        onClick={() => previewManualReport(lesson)}>Звірити з Logika</button>
+                                                    <span className="parents-muted">{absentsByLesson[key] === undefined
+                                                        ? 'Відсутні — з Logika перед відправкою'
+                                                        : 'Відсутні — введені вручну'}</span>
+                                                    {absentsByLesson[key] !== undefined && <button type="button" className="btn btn-secondary btn-sm"
+                                                        disabled={isSending} onClick={() => setAbsentsByLesson(prev => {
+                                                            const next = { ...prev }; delete next[key]; return next
+                                                        })}>Брати з Logika</button>}
+                                                </div>
+                                            )}
+
+                                            {isMakeupOpen && (
+                                                <div className="parents-makeup-box">
+                                                    <div className="parents-makeup-box-head">
+                                                        <span className="parents-makeup-box-title">Додатково на відпрацювання</span>
+                                                        <span className="parents-makeup-box-hint">запросити раніше перед наступним уроком</span>
+                                                    </div>
+                                                    <div className="parents-makeup-box-row">
+                                                        <input
+                                                            type="text"
+                                                            className="form-input"
+                                                            value={currentMakeupValue}
+                                                            onChange={(event) => setExtraMakeupByLesson(prev => ({ ...prev, [key]: event.target.value }))}
+                                                            onKeyDown={(event) => {
+                                                                if (event.key === 'Enter' && !isSending && savingMakeupKey !== key) {
+                                                                    event.preventDefault()
+                                                                    saveExtraMakeupStudents(lesson, currentMakeupValue, lesson.lesson_run_date)
+                                                                }
+                                                            }}
+                                                            placeholder="Введіть імена через кому (напр.: Войтенко Роман, Ярина Артем)"
+                                                            disabled={isSending || savingMakeupKey === key}
+                                                            aria-label="Додаткові учні на відпрацювання"
+                                                        />
+                                                        <button
+                                                            type="button"
+                                                            className="btn btn-secondary btn-sm"
+                                                            onClick={() => saveExtraMakeupStudents(lesson, currentMakeupValue, lesson.lesson_run_date)}
+                                                            disabled={isSending || savingMakeupKey === key}
+                                                            title="Зберегти список для автозвіту"
+                                                        >
+                                                            {savingMakeupKey === key ? 'Зберігаю…' : 'Зберегти'}
+                                                        </button>
+                                                        {makeupNamesCount > 0 && (
+                                                            <button
+                                                                type="button"
+                                                                className="btn btn-sm broadcast-btn-ghost broadcast-btn-danger-ghost"
+                                                                onClick={() => saveExtraMakeupStudents(lesson, '', lesson.lesson_run_date)}
+                                                                disabled={isSending || savingMakeupKey === key}
+                                                            >
+                                                                Очистити
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            )}
                                         </div>
                                     </article>
                                 )
@@ -1635,6 +1820,22 @@ function ParentsReport() {
 
                         <label className="form-group parents-wide">
                             <span className="form-label">Prompt для Google AI</span>
+                            {promptDraftRestored && (
+                                <div className="draft-inline-notice" style={{ marginBottom: '8px' }}>
+                                    <span>Відновлено незбережену чернетку промпта</span>
+                                    <button
+                                        type="button"
+                                        className="draft-clear-link"
+                                        onClick={() => {
+                                            clearDraft(PARENTS_PROMPT_DRAFT_KEY)
+                                            setPromptDraftRestored(false)
+                                            loadAll()
+                                        }}
+                                    >
+                                        Скинути
+                                    </button>
+                                </div>
+                            )}
                             <textarea
                                 className="form-textarea parents-prompt"
                                 value={settings?.prompt_template || ''}
@@ -1811,6 +2012,92 @@ function ParentsReport() {
                             </button>
                         </div>
                 </FloatingPanel>
+            )}
+
+            {/* Модальне вікно додавання учнів на відпрацювання (ще до відправки автозвіту) */}
+            {makeupModal && (
+                <div className="modal-overlay" onClick={() => !savingMakeupKey && setMakeupModal(null)}>
+                    <div
+                        className="modal broadcast-detail-modal"
+                        style={{ maxWidth: '520px' }}
+                        role="dialog"
+                        aria-modal="true"
+                        onClick={(event) => event.stopPropagation()}
+                    >
+                        <div className="broadcast-modal-header">
+                            <div className="broadcast-modal-heading-col">
+                                <h3 className="broadcast-modal-title">{makeupModal.lesson.group_name}</h3>
+                                <p className="parents-muted" style={{ margin: '6px 0 0' }}>
+                                    Додаткові учні на відпрацювання (були лише на частині уроку)
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                className="broadcast-modal-close"
+                                onClick={() => !savingMakeupKey && setMakeupModal(null)}
+                                aria-label="Закрити"
+                            >
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                                    <path d="M18 6 6 18M6 6l12 12" />
+                                </svg>
+                            </button>
+                        </div>
+
+                        <div className="form-group" style={{ marginBottom: '10px' }}>
+                            <label className="form-label">Імена учнів (через кому)</label>
+                            <textarea
+                                className="form-textarea"
+                                rows={3}
+                                autoFocus
+                                value={makeupModal.value}
+                                onChange={(event) => setMakeupModal(prev => ({ ...prev, value: event.target.value }))}
+                                placeholder="Наприклад: Войтенко Роман, Ярина Артем, Мельченко Кирило"
+                                disabled={!!savingMakeupKey}
+                            />
+                        </div>
+
+                        <div className="parents-makeup-preview-hint">
+                            У звіті автоматично додасться рядок:{' '}
+                            <strong>
+                                ❗️також на відпрацювання запрошується: {makeupModal.value.trim() || 'Імена учнів'}❗️
+                            </strong>
+                            {' '}(і їх також буде додано до нагадування перед наступним уроком).
+                        </div>
+
+                        <div className="broadcast-modal-footer">
+                            <div>
+                                {makeupModal.lesson.extra_makeup_students && (
+                                    <button
+                                        type="button"
+                                        className="btn broadcast-btn-ghost broadcast-btn-danger-ghost"
+                                        onClick={() => saveExtraMakeupStudents(makeupModal.lesson, '')}
+                                        disabled={!!savingMakeupKey}
+                                    >
+                                        Очистити
+                                    </button>
+                                )}
+                            </div>
+                            <div className="broadcast-modal-actions-right">
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    onClick={() => setMakeupModal(null)}
+                                    disabled={!!savingMakeupKey}
+                                >
+                                    Скасувати
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    onClick={() => saveExtraMakeupStudents(makeupModal.lesson, makeupModal.value)}
+                                    disabled={!!savingMakeupKey}
+                                >
+                                    {savingMakeupKey ? 'Зберігаю…' : 'Зберегти'}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
             )}
         </div>
     )

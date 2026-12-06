@@ -1,12 +1,8 @@
 import { useLayoutEffect, useRef, useState, useEffect } from 'react'
+import { PLANNER_COLORS } from '../utils/plannerValues'
 import './PlannerEventMenu.css'
 
-const colors = [
-    ['Лавандовий', '#a4bdfc'], ['Шавлія', '#7ae7bf'], ['Виноградний', '#dbadff'],
-    ['Фламінго', '#ff887c'], ['Банановий', '#fbd75b'], ['Мандариновий', '#ffb878'],
-    ['Бірюзовий', '#46d6db'], ['Графітовий', '#e1e1e1'], ['Чорничний', '#5484ed'],
-    ['Базиліковий', '#51b749'], ['Томатний', '#dc2127'],
-]
+const colors = PLANNER_COLORS
 
 export default function PlannerEventMenu({ item, x, y, busy, onColor, onDelete, onClose }) {
     const menuRef = useRef(null)

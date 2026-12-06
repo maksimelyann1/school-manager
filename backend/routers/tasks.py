@@ -47,6 +47,7 @@ class TaskValues(BaseModel):
     recurrence: list[str] = Field(default_factory=list, max_length=20)
     attendees: list[dict] = Field(default_factory=list, max_length=100)
     meet_requested: bool = False
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     reminder_preferences: ReminderPreferences | None = None
 
 
@@ -75,6 +76,7 @@ class EditTask(BaseModel):
     recurrence: list[str] | None = Field(default=None, max_length=20)
     attendees: list[dict] | None = Field(default=None, max_length=100)
     meet_requested: bool | None = None
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     reminder_preferences: ReminderPreferences | None = None
 
 
@@ -161,7 +163,8 @@ def validated_values(db, data, item_id=None):
         if not values['google_calendar_id']:
             raise HTTPException(422, 'Підключіть Google та виберіть календар у блоці Google Календар')
     values.update(location=(data.get('location') or '').strip(), recurrence=json.dumps(recurrence),
-                  attendees=json.dumps(attendees), meet_requested=int(meet_requested))
+                  attendees=json.dumps(attendees), meet_requested=int(meet_requested),
+                  color=data.get('color') or None)
     if values["google_enabled"] and not values["start_date"]:
         raise HTTPException(422, "Для Google Календаря потрібна дата")
     return values
@@ -224,6 +227,288 @@ def list_tasks(start: date | None = None, end: date | None = None,
     total = query.count()
     items = query.order_by(PlannerItem.start_date, PlannerItem.start_at, PlannerItem.created_at).offset(offset).limit(limit).all()
     return {"items": serialize_many(items, db), "total": total, "has_more": total > offset + len(items)}
+
+
+def _base_visible_tasks_query(db: Session):
+    """Повертає базовий запит видимих задач/подій з урахуванням прихованих Google-календарів."""
+    query = db.query(PlannerItem)
+    visible_ids = (
+        db.query(PlannerExternalLink.item_id)
+        .join(PlannerCalendar, PlannerCalendar.id == PlannerExternalLink.calendar_id)
+        .join(PlannerConnection, PlannerConnection.id == PlannerCalendar.connection_id)
+        .filter(PlannerCalendar.visible == 1, PlannerConnection.state.in_(["connected", "reauth", "error"]))
+    )
+    query = query.filter(or_(PlannerItem.source != "google", PlannerItem.id.in_(visible_ids)))
+    hidden_calendars = (
+        db.query(PlannerCalendar.id)
+        .join(PlannerConnection, PlannerConnection.id == PlannerCalendar.connection_id)
+        .filter(
+            PlannerCalendar.visible == 0,
+            PlannerCalendar.managed == 0,
+            PlannerConnection.state.in_(["connected", "reauth", "error"]),
+        )
+    )
+    return query.filter(
+        or_(
+            PlannerItem.source == "google",
+            PlannerItem.google_enabled == 0,
+            PlannerItem.google_calendar_id.is_(None),
+            PlannerItem.google_calendar_id.notin_(hidden_calendars),
+        )
+    )
+
+
+@router.get("/counts")
+def get_task_bucket_counts(timezone_name: str = "Europe/Kyiv", db: Session = Depends(get_db)):
+    """Повертає лічильники вкладок задачника (без дати, прострочені, нагадування, кошик)."""
+    tz = zone(timezone_name)
+    base_active = _base_visible_tasks_query(db).filter(PlannerItem.deleted_at.is_(None))
+    now_iso = utc_now()
+    today_iso = datetime.now(tz).date().isoformat()
+
+    undated_count = base_active.filter(
+        PlannerItem.status == "open",
+        PlannerItem.start_date.is_(None),
+    ).count()
+
+    overdue_count = base_active.filter(
+        PlannerItem.kind == "task",
+        PlannerItem.status == "open",
+        or_(
+            and_(PlannerItem.start_at.isnot(None), PlannerItem.start_at < now_iso),
+            and_(PlannerItem.start_at.is_(None), PlannerItem.start_date < today_iso),
+        ),
+    ).count()
+
+    missed_ids = db.query(PlannerReminder.item_id).filter(
+        PlannerReminder.channel == "system",
+        PlannerReminder.state == "missed",
+    )
+    reminders_count = base_active.filter(
+        PlannerItem.status == "open",
+        PlannerItem.id.in_(missed_ids),
+    ).count()
+
+    trash_count = _base_visible_tasks_query(db).filter(PlannerItem.deleted_at.isnot(None)).count()
+
+    return {
+        "undated": undated_count,
+        "overdue": overdue_count,
+        "reminders": reminders_count,
+        "trash": trash_count,
+    }
+
+
+@router.get("/lessons")
+def list_calendar_lessons(
+    start: date | None = None,
+    end: date | None = None,
+    timezone_name: str = "Europe/Kyiv",
+    db: Session = Depends(get_db),
+):
+    """Повертає розгорнутий список уроків Logika для опціонального відображення в сітці календаря."""
+    from models import ParentReportLesson
+    from routers.parents_report import (
+        KYIV_TZ,
+        WEEKDAY_MAP,
+        _get_or_create_settings,
+        _normalize_day,
+        _normalize_time,
+        _parse_iso_datetime,
+        _telegram_group_for_lesson,
+    )
+
+    tz = zone(timezone_name)
+    start = start or datetime.now(tz).date().replace(day=1)
+    end = end or (start + timedelta(days=42))
+    if end <= start or (end - start).days > 370:
+        raise HTTPException(422, "Виберіть діапазон до одного року")
+
+    settings = _get_or_create_settings(db)
+    default_duration = (settings.default_duration_minutes if settings else 90) or 90
+    lessons = db.query(ParentReportLesson).order_by(
+        ParentReportLesson.row_order,
+        ParentReportLesson.start_time,
+    ).all()
+
+    items = []
+    total_days = (end - start).days
+    for lesson in lessons:
+        duration = lesson.duration_minutes or default_duration
+        tg = _telegram_group_for_lesson(db, lesson)
+        postponed_start = _parse_iso_datetime(getattr(lesson, "postponed_start_at", None))
+        postponed_from = (getattr(lesson, "postponed_from_date", None) or "").strip()
+
+        # Додаємо перенесену дату, якщо вона потрапляє у вибраний діапазон календаря
+        if postponed_start and start <= postponed_start.date() < end:
+            end_dt = postponed_start + timedelta(minutes=duration)
+            items.append({
+                "id": f"logika-lesson:{lesson.id}:{postponed_start.date().isoformat()}:postponed",
+                "lesson_id": lesson.id,
+                "kind": "logika_lesson",
+                "title": lesson.group_name or "Урок",
+                "group_name": lesson.group_name or "",
+                "course": lesson.course or "",
+                "lesson_code": lesson.lesson_code or "",
+                "lesson_title": lesson.lesson_title or lesson.topic or "",
+                "date": postponed_start.date().isoformat(),
+                "time": postponed_start.strftime("%H:%M"),
+                "end_time": end_dt.strftime("%H:%M"),
+                "start": postponed_start.isoformat(),
+                "end": end_dt.isoformat(),
+                "is_postponed": True,
+                "is_paused": bool(lesson.is_paused),
+                "telegram_group_id": tg.id if tg else None,
+                "telegram_group_name": tg.name if tg else "",
+            })
+
+        day_key = _normalize_day(lesson.day or "")
+        weekday = WEEKDAY_MAP.get(day_key)
+        if weekday is None:
+            continue
+        start_time_str = _normalize_time(lesson.start_time or "")
+        try:
+            hour, minute = [int(part) for part in start_time_str.split(":", 1)]
+        except Exception:
+            continue
+
+        for offset_days in range(total_days):
+            cur_date = start + timedelta(days=offset_days)
+            if cur_date.weekday() != weekday:
+                continue
+            cur_iso = cur_date.isoformat()
+            if postponed_from and cur_iso == postponed_from:
+                continue
+            start_dt = datetime.combine(cur_date, time(hour, minute), tzinfo=KYIV_TZ)
+            end_dt = start_dt + timedelta(minutes=duration)
+            items.append({
+                "id": f"logika-lesson:{lesson.id}:{cur_iso}",
+                "lesson_id": lesson.id,
+                "kind": "logika_lesson",
+                "title": lesson.group_name or "Урок",
+                "group_name": lesson.group_name or "",
+                "course": lesson.course or "",
+                "lesson_code": lesson.lesson_code or "",
+                "lesson_title": lesson.lesson_title or lesson.topic or "",
+                "date": cur_iso,
+                "time": start_dt.strftime("%H:%M"),
+                "end_time": end_dt.strftime("%H:%M"),
+                "start": start_dt.isoformat(),
+                "end": end_dt.isoformat(),
+                "is_postponed": False,
+                "is_paused": bool(lesson.is_paused),
+                "telegram_group_id": tg.id if tg else None,
+                "telegram_group_name": tg.name if tg else "",
+            })
+
+    items.sort(key=lambda entry: entry["start"])
+    return {"items": items}
+
+
+@router.post("/overdue/move-today")
+def move_overdue_tasks_to_today(timezone_name: str = "Europe/Kyiv", db: Session = Depends(get_db)):
+    """Масово переносить усі редаговані прострочені задачі на сьогодні."""
+    tz = zone(timezone_name)
+    now_local = datetime.now(tz)
+    today_date = now_local.date()
+    today_iso = today_date.isoformat()
+    now_utc_iso = utc_now()
+
+    overdue_items = _base_visible_tasks_query(db).filter(
+        PlannerItem.deleted_at.is_(None),
+        PlannerItem.kind == "task",
+        PlannerItem.status == "open",
+        or_(
+            and_(PlannerItem.start_at.isnot(None), PlannerItem.start_at < now_utc_iso),
+            and_(PlannerItem.start_at.is_(None), PlannerItem.start_date < today_iso),
+        ),
+    ).all()
+
+    moved = 0
+    skipped = 0
+    for item in overdue_items:
+        if item.read_only or (item.recurrence and item.recurrence != "[]"):
+            skipped += 1
+            continue
+        old_data = serialize(item)
+        new_data = {**old_data, "date": today_iso, "end_date": today_iso}
+        # Якщо задача з часом уже була сьогодні в минулому (або її старий час сьогодні вже минув) — ставимо на весь день сьогодні
+        if old_data.get("time"):
+            try:
+                hour, minute = [int(part) for part in str(old_data["time"]).split(":", 1)]
+                candidate = datetime.combine(today_date, time(hour, minute), tzinfo=tz)
+                if candidate <= now_local:
+                    new_data["time"] = None
+                    new_data["end_time"] = None
+            except Exception:
+                new_data["time"] = None
+                new_data["end_time"] = None
+
+        try:
+            values = validated_values(db, new_data, item.id)
+        except HTTPException:
+            skipped += 1
+            continue
+
+        values.update(updated_at=utc_now(), revision=item.revision + 1)
+        for key, value in values.items():
+            setattr(item, key, value)
+        db.flush()
+        update_reminders(db, item, old_data)
+        queue_sync(db, item)
+        moved += 1
+
+    db.commit()
+    return {
+        "ok": True,
+        "moved_count": moved,
+        "skipped_count": skipped,
+        "message": f"Перенесено на сьогодні: {moved}" if moved else "Немає задач для перенесення",
+    }
+
+
+@router.delete("/trash")
+def empty_trash(db: Session = Depends(get_db)):
+    """Остаточно очищує кошик (збереже лише записи, які ще очікують синхронізації видалення з Google)."""
+    trashed = _base_visible_tasks_query(db).filter(PlannerItem.deleted_at.isnot(None)).all()
+    if not trashed:
+        return {"ok": True, "deleted_count": 0, "skipped_count": 0, "message": "Кошик вже порожній"}
+
+    pending_sync_ids = {
+        row[0]
+        for row in db.query(PlannerSyncJob.item_id).filter(PlannerSyncJob.item_id.isnot(None)).all()
+    }
+    deleted_count = 0
+    skipped_count = 0
+    files_to_remove = []
+
+    for item in trashed:
+        if item.id in pending_sync_ids:
+            skipped_count += 1
+            continue
+        attachments = db.query(PlannerAttachment).filter_by(item_id=item.id).all()
+        for att in attachments:
+            files_to_remove.append(planner_file_path(att.stored_filename))
+            db.delete(att)
+        db.query(PlannerReminder).filter_by(item_id=item.id).delete(synchronize_session=False)
+        db.query(PlannerReminderOverride).filter_by(item_id=item.id).delete(synchronize_session=False)
+        db.query(PlannerExternalLink).filter_by(item_id=item.id).delete(synchronize_session=False)
+        db.delete(item)
+        deleted_count += 1
+
+    db.commit()
+    for path in files_to_remove:
+        remove_file_quiet(path)
+
+    msg = f"Кошик очищено (видалено: {deleted_count})"
+    if skipped_count:
+        msg += f". Залишено {skipped_count} — очікують синхронізації з Google"
+    return {
+        "ok": True,
+        "deleted_count": deleted_count,
+        "skipped_count": skipped_count,
+        "message": msg,
+    }
 
 
 @router.post("", status_code=201)

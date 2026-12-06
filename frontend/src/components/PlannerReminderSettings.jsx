@@ -4,18 +4,24 @@ import { ReminderChoices } from './PlannerReminderControls'
 
 const telegramPresetLabel = 'Позначати Telegram у нових подіях'
 
-export default function PlannerReminderSettings({ onChanged, calendars }) {
-    const [settings, setSettings] = useState(null)
+export default function PlannerReminderSettings({ onChanged, onSettings, calendars, initialSettings = null, embedded = false }) {
+    const [settings, setSettings] = useState(initialSettings)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
     const [saved, setSaved] = useState(false)
     useEffect(() => {
+        if (initialSettings && !settings) {
+            setSettings(initialSettings)
+        }
+    }, [initialSettings])
+    useEffect(() => {
+        if (initialSettings) return undefined
         const controller = new AbortController()
         api.get('/planner/reminder-settings', { signal: controller.signal })
-            .then(setSettings)
+            .then(data => { setSettings(data); onSettings?.(data) })
             .catch(err => { if (err.name !== 'AbortError') setError('Не вдалося завантажити налаштування нагадувань.') })
         return () => controller.abort()
-    }, [])
+    }, [initialSettings, onSettings])
     const change = value => { setSettings(value); setSaved(false) }
     const calendarValue = id => settings.calendars?.find(calendar => calendar.calendar_id === id)?.preferences
     const changeCalendar = (id, preferences) => change({ ...settings, calendars: [
@@ -23,11 +29,17 @@ export default function PlannerReminderSettings({ onChanged, calendars }) {
     ] })
     const save = async () => {
         setBusy(true); setError(''); setSaved(false)
-        try { setSettings(await api.put('/planner/reminder-settings', settings)); setSaved(true); onChanged() }
+        try {
+            const updated = await api.put('/planner/reminder-settings', settings)
+            setSettings(updated)
+            onSettings?.(updated)
+            setSaved(true)
+            onChanged()
+        }
         catch (err) { setError(typeof err.data?.detail === 'string' ? err.data.detail : 'Не вдалося зберегти налаштування.') }
         finally { setBusy(false) }
     }
-    return <details className="planner-google planner-reminder-settings"><summary>Нагадування · налаштування календарів</summary>
+    return <details className="planner-google planner-reminder-settings" open={embedded || undefined}><summary>Нагадування · налаштування календарів</summary>
         {error && <p className="planner-error" role="alert">{error}</p>}
         {!settings && !error && <p>Завантаження…</p>}
         {settings && <>

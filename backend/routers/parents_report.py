@@ -250,6 +250,7 @@ class ScheduleUpdate(BaseModel):
     duration_minutes: int | None = None
     last_report_date: str | None = None
     absents: str | None = None
+    extra_makeup_students: str | None = None
     row_order: int | None = None
 
 
@@ -288,7 +289,14 @@ class SendReportRequest(BaseModel):
     lesson_date: date | None = None
     review_run_id: int | None = None
     absents: str | None = None
+    extra_makeup_students: str | None = None
     test: bool | None = None
+
+
+class ExtraMakeupUpdateRequest(BaseModel):
+    """Запит на збереження додаткових учнів на відпрацювання (були лише на частині уроку)."""
+    extra_makeup_students: str = ""
+    lesson_date: date | None = None
 
 
 class ReportNeedsReview(HTTPException):
@@ -1350,10 +1358,133 @@ def _serialize_course(course: ParentReportCourse, include_lessons: bool = False)
     return data
 
 
+def _split_student_names(raw: str | None) -> list[str]:
+    """Розбиває список імен учнів через кому/крапку з комою/перенос та прибирає дублікати."""
+    if not raw:
+        return []
+    result = []
+    seen = set()
+    for part in re.split(r"[,;\n]+", str(raw)):
+        cleaned = part.strip().strip(".!")
+        if not cleaned:
+            continue
+        key = " ".join(cleaned.lower().split())
+        if key not in seen:
+            seen.add(key)
+            result.append(cleaned)
+    return result
+
+
+def _merge_makeup_students(absents: str | None, extra_makeup: str | None) -> str:
+    """Об'єднує відсутніх із додатковими учнями на відпрацювання без дублікатів."""
+    combined = _split_student_names(f"{absents or ''}, {extra_makeup or ''}")
+    return ", ".join(combined)
+
+
+def _resolve_extra_makeup_target_date(
+    lesson: ParentReportLesson,
+    settings: ParentReportSettings | None = None,
+    explicit_date: date | None = None,
+) -> date:
+    """Визначає дату уроку, до якої слід прив'язати список додаткових учнів на відпрацювання."""
+    if explicit_date is not None:
+        return explicit_date
+    if settings is not None:
+        context = _lesson_schedule_context(lesson, settings)
+        if context:
+            lesson_date = context["lesson_date"]
+            if not context.get("is_postponed") and _lesson_date_is_closed(lesson, lesson_date):
+                return lesson_date + timedelta(days=7)
+            return lesson_date
+    return _today_kyiv()
+
+
+def _active_extra_makeup_students(
+    lesson: ParentReportLesson,
+    lesson_date: date | None = None,
+) -> str:
+    """Повертає актуальний список додаткових учнів на відпрацювання для конкретного уроку й дати."""
+    names = _split_student_names(getattr(lesson, "extra_makeup_students", None))
+    if not names:
+        return ""
+    stored_date = (getattr(lesson, "extra_makeup_lesson_date", None) or "").strip()
+    if not stored_date:
+        return ", ".join(names)
+    if lesson_date is not None:
+        return ", ".join(names) if stored_date == lesson_date.isoformat() else ""
+    try:
+        parsed_date = date.fromisoformat(stored_date)
+    except ValueError:
+        return ", ".join(names)
+    # Показуємо в розкладі, якщо дата уроку ще актуальна (сьогодні/майбутнє або ще не закритий звіт)
+    if parsed_date >= _today_kyiv() or not _lesson_date_is_closed(lesson, parsed_date):
+        return ", ".join(names)
+    return ""
+
+
+def _apply_extra_makeup_to_report_text(
+    text: str,
+    extra_makeup: str | None,
+    absents: str | None = None,
+) -> str:
+    """Детерміновано додає рядок про додаткових учнів на відпрацювання у згенерований звіт."""
+    if not text or not extra_makeup:
+        return text
+
+    absent_keys = {" ".join(name.lower().split()) for name in _split_student_names(absents)}
+    extra_names = [
+        name
+        for name in _split_student_names(extra_makeup)
+        if " ".join(name.lower().split()) not in absent_keys
+    ]
+    if not extra_names:
+        return text
+
+    if "на відпрацювання запрошується" in text.lower():
+        return text
+
+    names_str = ", ".join(extra_names)
+    lines = text.splitlines()
+
+    # Варіант 1: у звіті вже є блок відсутніх — додаємо рядок «❗️також на відпрацювання запрошується: ...❗️» одразу під ним
+    for idx, line in enumerate(lines):
+        lower = line.lower()
+        if any(marker in lower for marker in ("були відсутні", "був відсутній", "була відсутня", "відсутні:")):
+            lines.insert(idx + 1, f"❗️також на відпрацювання запрошується: {names_str}❗️")
+            return "\n".join(lines)
+
+    # Варіант 2: відсутніх за журналом немає, але є учні на відпрацювання — вставляємо окремий блок перед «ВАЖЛИВО» / «1️⃣»
+    student_phrase = "цього студента" if len(extra_names) == 1 else "цих студентів"
+    makeup_block = [
+        f"❗️На відпрацювання запрошується: {names_str}❗️",
+        "",
+        f"Прошу наступного заняття приєднатися {student_phrase} на 30 хвилин раніше.",
+        "",
+    ]
+
+    for idx, line in enumerate(lines):
+        lower = line.lower()
+        if "важливо" in lower or "1️⃣" in line or "тема уроку" in lower:
+            if idx > 0 and lines[idx - 1].strip() != "":
+                makeup_block = [""] + makeup_block
+            lines[idx:idx] = makeup_block
+            return "\n".join(lines)
+
+    # Якщо шаблон нестандартний — вставляємо після першого абзацу-привітання
+    if lines:
+        insert_at = 1
+        while insert_at < len(lines) and lines[insert_at].strip() == "":
+            insert_at += 1
+        lines[insert_at:insert_at] = [""] + makeup_block
+        return "\n".join(lines)
+    return "\n".join(makeup_block).strip()
+
+
 def _serialize_lesson(lesson: ParentReportLesson, settings: ParentReportSettings | None = None) -> dict[str, Any]:
     default_duration = (settings.default_duration_minutes if settings else DEFAULT_DURATION_MINUTES) or DEFAULT_DURATION_MINUTES
     telegram_group = lesson.telegram_group
     postponed_start = _parse_iso_datetime(getattr(lesson, "postponed_start_at", None))
+    active_extra_makeup = _active_extra_makeup_students(lesson)
     return {
         "id": lesson.id,
         "source_sheet": lesson.source_sheet,
@@ -1376,6 +1507,8 @@ def _serialize_lesson(lesson: ParentReportLesson, settings: ParentReportSettings
         "duration_minutes": lesson.duration_minutes or default_duration,
         "last_report_date": lesson.last_report_date or "",
         "absents": lesson.absents or "",
+        "extra_makeup_students": active_extra_makeup,
+        "extra_makeup_lesson_date": (getattr(lesson, "extra_makeup_lesson_date", None) or "") if active_extra_makeup else "",
         "is_paused": bool(lesson.is_paused),
         "is_postponed": bool(postponed_start),
         "postponed_start_at": postponed_start.isoformat() if postponed_start else "",
@@ -1565,6 +1698,7 @@ def _is_lesson_pending(
         "delivery_warning": UNCERTAIN_MESSAGE if delivery else "",
         "is_postponed": bool(context.get("is_postponed")),
         "postponed_from_date": context.get("postponed_from_date") or "",
+        "extra_makeup_students": _active_extra_makeup_students(lesson, context["lesson_date"]),
     }
 
 
@@ -1608,6 +1742,7 @@ def _context_values(
         "topic": detail_topic,
         "report": detail_topic,
         "absents": absents_value,
+        "extra_makeup_students": _active_extra_makeup_students(lesson, lesson_date),
         "date": lesson_date.strftime("%d.%m.%Y"),
         "time": lesson.start_time or "",
     }
@@ -2178,6 +2313,11 @@ def _record_report_run(
 def _mark_lesson_reported(db: Session, lesson: ParentReportLesson, lesson_date: date, absents: str | None):
     lesson.last_report_date = _format_display_date(lesson_date)
     lesson.absents = (absents or "").strip()
+    # Очищуємо одноразовий список додаткових учнів на відпрацювання після відправки звіту за цю дату
+    stored_makeup_date = (getattr(lesson, "extra_makeup_lesson_date", None) or "").strip()
+    if not stored_makeup_date or stored_makeup_date == lesson_date.isoformat():
+        lesson.extra_makeup_students = None
+        lesson.extra_makeup_lesson_date = None
     lesson.postponed_start_at = None
     lesson.postponed_from_date = None
     lesson.postponed_created_at = None
@@ -2328,8 +2468,10 @@ async def _after_report_delivery(db, lesson, settings, telegram_group, schedule,
         return
     followup = None
     try:
+        # У нагадуванні перед наступним уроком запрошуємо і відсутніх, і додаткових учнів на відпрацювання
+        followup_students = _merge_makeup_students(run.absents, getattr(run, "extra_makeup_students", None))
         followup = _create_report_followup_auto_message(
-            db, lesson, settings, telegram_group, schedule, run, run.absents or "",
+            db, lesson, settings, telegram_group, schedule, run, followup_students,
         )
         db.commit()
     except Exception as error:
@@ -2404,7 +2546,8 @@ async def reconcile_report_deliveries(db: Session, *, force: bool = False):
 
 
 async def _send_lesson_report(db, lesson, settings, message, absents, is_auto, is_test,
-                              *, lesson_date=None, review_run_id=None, use_logika_absents=False):
+                              *, lesson_date=None, review_run_id=None, use_logika_absents=False,
+                              extra_makeup_students=None):
     from routers.logika import _sync_lock
 
     async with _report_send_lock, _sync_lock:
@@ -2418,6 +2561,7 @@ async def _send_lesson_report(db, lesson, settings, message, absents, is_auto, i
             return await _send_lesson_report_locked(
                 db, lesson, settings, message, absents, is_auto, is_test,
                 report_lesson=report_lesson, use_logika_absents=use_logika_absents,
+                extra_makeup_students=extra_makeup_students,
             )
         except ReportNeedsReview as error:
             db.rollback()
@@ -2439,6 +2583,7 @@ async def _send_lesson_report_locked(
     request_id: UUID | None = None,
     report_lesson: ParentReportLesson | None = None,
     use_logika_absents: bool = False,
+    extra_makeup_students: str | None = None,
 ) -> dict[str, Any]:
     report_lesson = report_lesson or lesson
     if is_auto and lesson.is_paused:
@@ -2509,6 +2654,11 @@ async def _send_lesson_report_locked(
             log=not is_auto,
         )
 
+    if extra_makeup_students is not None:
+        effective_extra_makeup = ", ".join(_split_student_names(extra_makeup_students))
+    else:
+        effective_extra_makeup = _active_extra_makeup_students(lesson, schedule["lesson_date"])
+
     report_text = (message or "").strip()
     if is_auto or not report_text or not is_test:
         await _sync_logika_lesson_before_report(
@@ -2520,6 +2670,8 @@ async def _send_lesson_report_locked(
             absents = report_lesson.absents or ""
     if not report_text:
         report_text = await _generate_ai_report(settings, report_lesson, absents, test=is_test, is_auto=is_auto)
+        if effective_extra_makeup:
+            report_text = _apply_extra_makeup_to_report_text(report_text, effective_extra_makeup, absents)
     elif is_test and not report_text.startswith("ТЕСТ"):
         report_text = f"ТЕСТ\n{report_text}"
 
@@ -2558,6 +2710,7 @@ async def _send_lesson_report_locked(
                 telegram_group.id, absents, is_auto, is_test,
             )
             report_run.delivery_key = delivery_key
+        report_run.extra_makeup_students = effective_extra_makeup or ""
         report_run.lesson_snapshot = _report_snapshot(report_lesson, schedule)
         report_run.resend_of_run_id = resend_of.id if resend_of else None
         report_run.telegram_random_id = str(secrets.randbits(63) or 1)
@@ -2654,6 +2807,7 @@ def _collect_pending(
             "telegram_group_id": telegram_group.id if telegram_group else None,
             "telegram_group_name": telegram_group.name if telegram_group else "",
             "mapping_ready": bool(telegram_group),
+            "extra_makeup_students": _active_extra_makeup_students(lesson, schedule["lesson_date"]),
         }
         reviewed_dates.add((lesson.id, run.lesson_date))
         pending.append(item)
@@ -3297,6 +3451,38 @@ def cancel_schedule_postpone(lesson_id: int, db: Session = Depends(get_db)):
     return _serialize_lesson(lesson, settings)
 
 
+@router.patch("/schedule/{lesson_id}/extra-makeup")
+def update_schedule_extra_makeup(
+    lesson_id: int,
+    payload: ExtraMakeupUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    """Зберігає список додаткових учнів на відпрацювання для конкретного уроку до відправки звіту."""
+    settings = _get_or_create_settings(db)
+    lesson = db.get(ParentReportLesson, lesson_id)
+    if not lesson:
+        raise HTTPException(status_code=404, detail="Урок не знайдено")
+
+    cleaned = ", ".join(_split_student_names(payload.extra_makeup_students))
+    if cleaned:
+        target_date = _resolve_extra_makeup_target_date(lesson, settings, payload.lesson_date)
+        lesson.extra_makeup_students = cleaned
+        lesson.extra_makeup_lesson_date = target_date.isoformat()
+        log_event(
+            "INFO",
+            "ParentsReport",
+            f"Додано учнів на відпрацювання для '{lesson.group_name}' ({target_date:%d.%m.%Y}): {cleaned}",
+        )
+    else:
+        lesson.extra_makeup_students = None
+        lesson.extra_makeup_lesson_date = None
+        log_event("INFO", "ParentsReport", f"Очищено додаткових учнів на відпрацювання для '{lesson.group_name}'")
+
+    db.commit()
+    db.refresh(lesson)
+    return _serialize_lesson(lesson, settings)
+
+
 @router.patch("/schedule/{lesson_id}/pause")
 def pause_schedule_row(lesson_id: int, payload: PauseLessonRequest, db: Session = Depends(get_db)):
     settings = _get_or_create_settings(db)
@@ -3521,6 +3707,7 @@ async def send_report(payload: SendReportRequest, db: Session = Depends(get_db))
         _raise_report_http(404, "Урок не знайдено", action="Відправка звіту")
 
     absents = payload.absents.strip() if payload.absents is not None else None
+    extra_makeup = payload.extra_makeup_students.strip() if payload.extra_makeup_students is not None else None
     test = bool(settings.test_mode) if payload.test is None else bool(payload.test)
     return await _send_lesson_report(
         db,
@@ -3533,6 +3720,7 @@ async def send_report(payload: SendReportRequest, db: Session = Depends(get_db))
         lesson_date=payload.lesson_date,
         review_run_id=payload.review_run_id,
         use_logika_absents=payload.absents is None,
+        extra_makeup_students=extra_makeup,
     )
 
 
@@ -3629,6 +3817,7 @@ def get_report_runs(limit: int = 100, db: Session = Depends(get_db), run_id: int
             "message": run.message or "",
             "error": run.error or "",
             "absents": run.absents or "",
+            "extra_makeup_students": getattr(run, "extra_makeup_students", None) or "",
             "is_auto": bool(run.is_auto),
             "is_test": bool(run.is_test),
             "created_at": run.created_at,

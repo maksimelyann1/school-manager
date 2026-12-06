@@ -6,7 +6,10 @@ import { useToast } from '../components/ToastProvider'
 import { useApi } from '../hooks/useApi'
 import { useClipboardFiles } from '../hooks/useClipboardFiles'
 import { useDragDropFiles } from '../hooks/useDragDropFiles'
+import { clearDraft, readDraft, writeDraft } from '../utils/draftStorage'
 import { getFileName, getFileType, isServerFile, stickerKey, toServerFile } from '../utils/fileInputs'
+
+const templateDraftKey = (templateId) => (templateId ? `template_edit_${templateId}` : 'template_new')
 
 
 function Templates() {
@@ -23,6 +26,8 @@ function Templates() {
     const [formFiles, setFormFiles] = useState([])
     const [saving, setSaving] = useState(false)
     const [selectedStickers, setSelectedStickers] = useState([])
+    const [draftRestored, setDraftRestored] = useState(false)
+    const [hasNewDraft, setHasNewDraft] = useState(() => Boolean(readDraft(templateDraftKey(null))))
     const textareaRef = useRef(null)
     const fileInputRef = useRef(null)
     const dropZoneRef = useRef(null)
@@ -57,13 +62,29 @@ function Templates() {
 
     const openCreateModal = () => {
         resetModalState()
+        const savedDraft = readDraft(templateDraftKey(null))
+        if (savedDraft && (savedDraft.name?.trim() || savedDraft.text?.trim())) {
+            setFormName(savedDraft.name || '')
+            setFormText(savedDraft.text || '')
+            setDraftRestored(true)
+        } else {
+            setDraftRestored(false)
+        }
         setIsModalOpen(true)
     }
 
     const openEditModal = (template) => {
         setEditingTemplate(template)
-        setFormName(template.name)
-        setFormText(template.text || '')
+        const savedDraft = readDraft(templateDraftKey(template.id))
+        if (savedDraft && (savedDraft.name !== template.name || savedDraft.text !== (template.text || ''))) {
+            setFormName(savedDraft.name ?? template.name)
+            setFormText(savedDraft.text ?? (template.text || ''))
+            setDraftRestored(true)
+        } else {
+            setFormName(template.name)
+            setFormText(template.text || '')
+            setDraftRestored(false)
+        }
         setExistingFiles(template.files || [])
         setFormFiles([])
         setSelectedStickers(template.stickers || [])
@@ -71,10 +92,36 @@ function Templates() {
         setIsModalOpen(true)
     }
 
-    const closeModal = () => {
+    const closeModal = (discardDraft = false) => {
+        if (discardDraft) {
+            const key = templateDraftKey(editingTemplate?.id || null)
+            clearDraft(key)
+            if (!editingTemplate) setHasNewDraft(false)
+        }
+        setDraftRestored(false)
         setIsModalOpen(false)
         resetModalState()
     }
+
+    // Автозбереження чернетки шаблону, щоб текст не зникав при випадковому закритті вікна
+    useEffect(() => {
+        if (!isModalOpen) return undefined
+        const key = templateDraftKey(editingTemplate?.id || null)
+        const timer = setTimeout(() => {
+            const hasContent = Boolean(formName.trim() || formText.trim())
+            const isModified = editingTemplate
+                ? (formName !== editingTemplate.name || formText !== (editingTemplate.text || ''))
+                : hasContent
+            if (hasContent && isModified) {
+                writeDraft(key, { name: formName, text: formText })
+                if (!editingTemplate) setHasNewDraft(true)
+            } else {
+                clearDraft(key)
+                if (!editingTemplate) setHasNewDraft(false)
+            }
+        }, 300)
+        return () => clearTimeout(timer)
+    }, [isModalOpen, editingTemplate, formName, formText])
 
     const appendFormFiles = (filesToAdd) => {
         const usableFiles = Array.from(filesToAdd || []).filter(Boolean)
@@ -199,7 +246,7 @@ function Templates() {
 
             await apiClient.form(url, payload, method, { toast: false })
             setAlert({ type: 'success', text: editingTemplate ? '\u0428\u0430\u0431\u043b\u043e\u043d \u043e\u043d\u043e\u0432\u043b\u0435\u043d\u043e!' : '\u0428\u0430\u0431\u043b\u043e\u043d \u0441\u0442\u0432\u043e\u0440\u0435\u043d\u043e!' })
-            closeModal()
+            closeModal(true)
             fetchTemplates()
         } catch (error) {
             setAlert({ type: 'error', text: 'Помилка підключення до сервера' })
@@ -230,7 +277,7 @@ function Templates() {
                 <div className="card-header">
                     <h3 className="card-title">Мої шаблони</h3>
                     <button className="btn btn-primary btn-sm" onClick={openCreateModal}>
-                        + Новий шаблон
+                        {hasNewDraft ? '+ Новий шаблон (є чернетка)' : '+ Новий шаблон'}
                     </button>
                 </div>
 
@@ -302,14 +349,38 @@ function Templates() {
             </div>
 
             {isModalOpen && (
-                <div className="modal-overlay" onClick={closeModal}>
+                <div className="modal-overlay" onClick={() => closeModal(false)}>
                     <div className="modal" onClick={e => e.stopPropagation()}>
                         <div className="modal-header">
                             <h3 className="modal-title">
                                 {editingTemplate ? 'Редагувати шаблон' : 'Новий шаблон'}
                             </h3>
-                            <button className="modal-close" onClick={closeModal}>×</button>
+                            <button className="modal-close" onClick={() => closeModal(false)}>×</button>
                         </div>
+
+                        {draftRestored && (
+                            <div className="draft-inline-notice" style={{ marginBottom: '12px' }}>
+                                <span>Відновлено незбережену чернетку</span>
+                                <button
+                                    type="button"
+                                    className="draft-clear-link"
+                                    onClick={() => {
+                                        clearDraft(templateDraftKey(editingTemplate?.id || null))
+                                        setDraftRestored(false)
+                                        if (editingTemplate) {
+                                            setFormName(editingTemplate.name)
+                                            setFormText(editingTemplate.text || '')
+                                        } else {
+                                            setFormName('')
+                                            setFormText('')
+                                            setHasNewDraft(false)
+                                        }
+                                    }}
+                                >
+                                    Скинути
+                                </button>
+                            </div>
+                        )}
 
                         <div className="form-group">
                             <label className="form-label">Назва шаблону</label>
@@ -360,7 +431,7 @@ function Templates() {
                             >
                                 {saving ? 'Збереження...' : 'Зберегти'}
                             </button>
-                            <button className="btn btn-secondary" onClick={closeModal}>
+                            <button className="btn btn-secondary" onClick={() => closeModal(true)}>
                                 Скасувати
                             </button>
                         </div>

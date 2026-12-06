@@ -17,3 +17,8 @@
 .planner-description-view a { color: var(--primary-light); }
 .planner-event-preview__attachments { display: grid; gap: 5px; margin-top: 12px; }
 .planner-event-preview__attachments a { color: var(--primary-light); font-size: 12px; overflow-wrap: anywhere; }
+.planner-event-preview__quick-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+.planner-preview-chip { padding: 5px 10px; border-radius: 7px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.04); color: var(--text-primary); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease; }
+.planner-preview-chip:hover:not(:disabled) { background: rgba(99, 102, 241, 0.16); border-color: rgba(99, 102, 241, 0.45); }
+.planner-preview-chip.active { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.42); color: #86efac; }
+.planner-preview-chip:disabled { opacity: 0.45; cursor: not-allowed; }

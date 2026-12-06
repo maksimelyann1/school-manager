@@ -67,6 +67,7 @@ def ensure_schema_migrations():
                 ("delivery_checked_at", "VARCHAR"),
                 ("lesson_snapshot", "TEXT"),
                 ("resend_of_run_id", "INTEGER"),
+                ("extra_makeup_students", "TEXT"),
             ):
                 if name not in run_columns:
                     connection.execute(text(f"ALTER TABLE parent_report_runs ADD COLUMN {name} {sql_type}"))
@@ -221,6 +222,14 @@ def ensure_schema_migrations():
             if "logika_schedule_id" not in parent_lesson_columns:
                 connection.execute(
                     text("ALTER TABLE parent_report_lessons ADD COLUMN logika_schedule_id INTEGER")
+                )
+            if "extra_makeup_students" not in parent_lesson_columns:
+                connection.execute(
+                    text("ALTER TABLE parent_report_lessons ADD COLUMN extra_makeup_students TEXT")
+                )
+            if "extra_makeup_lesson_date" not in parent_lesson_columns:
+                connection.execute(
+                    text("ALTER TABLE parent_report_lessons ADD COLUMN extra_makeup_lesson_date VARCHAR")
                 )
             if "row_order" not in parent_lesson_columns:
                 connection.execute(

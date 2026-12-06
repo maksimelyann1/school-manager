@@ -235,9 +235,31 @@ class PendingReportItem(BaseModel):
     lesson_date: Optional[str] = ""
     start_time: Optional[str] = ""
     absents: Optional[str] = ""
+    extra_makeup_students: Optional[str] = ""
     lesson_run_date: str = ""
     manual_required: bool = False
     manual_reason: str = ""
+
+class TodayLessonItem(BaseModel):
+    lesson_id: int
+    group_name: str
+    course: Optional[str] = ""
+    lesson_code: Optional[str] = ""
+    lesson_title: Optional[str] = ""
+    start_time: str
+    end_time: str
+    start_at: str
+    end_at: str
+    status: str  # upcoming | in_progress | finished
+    time_left: str
+    is_paused: bool = False
+    is_postponed: bool = False
+    report_sent: bool = False
+    telegram_group_id: Optional[int] = None
+    telegram_group_name: Optional[str] = ""
+    mapping_ready: bool = False
+    lesson_run_date: str = ""
+    extra_makeup_students: Optional[str] = ""
 
 class NextAutoReportItem(BaseModel):
     lesson_id: int
@@ -267,3 +289,4 @@ class DashboardStatsResponse(BaseModel):
     logika_teacher_name: Optional[str] = None
     logika_login: Optional[str] = None
     reports_info: Optional[ReportsDashboardInfo] = None
+    today_lessons: List[TodayLessonItem] = Field(default_factory=list)

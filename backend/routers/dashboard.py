@@ -7,16 +7,21 @@ from database import get_db
 from models import Group, AutoMessage, LogikaSettings, ParentReportLesson
 from schemas import DashboardStatsResponse
 from routers.parents_report import (
+    _active_extra_makeup_students,
     _collect_pending,
     _get_or_create_settings,
+    _normalize_day,
+    _normalize_time,
+    _parse_iso_datetime,
     _telegram_group_for_lesson,
     KYIV_TZ,
+    WEEKDAY_MAP,
     _lesson_schedule_context,
     _lesson_date_is_closed,
     _blocking_report_run,
     _manual_report_runs,
 )
-from datetime import timedelta
+from datetime import time as dt_time, timedelta
 from pyrogram_client import pyrogram_manager
 from routers.auto_messages import _next_target_datetime
 
@@ -27,19 +32,115 @@ def get_time_left_str(target_dt: datetime) -> str:
     diff = target_dt - now
     if diff.total_seconds() <= 0:
         return "Очікує відправки"
-    days = diff.days
-    seconds = diff.seconds
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    
-    if days == 0:
+
+    # Рахуємо календарні дні, щоб завтрашній час (< 24 год) не підписувався як «сьогодні»
+    calendar_days = (target_dt.date() - now.date()).days
+    total_minutes = max(1, int(diff.total_seconds() // 60))
+    hours = total_minutes // 60
+    minutes = total_minutes % 60
+
+    if calendar_days <= 0:
         if hours == 0:
             return f"через {minutes} хв"
         return f"сьогодні о {target_dt.strftime('%H:%M')} (через {hours} год)"
-    elif days == 1:
+    if calendar_days == 1:
         return f"завтра о {target_dt.strftime('%H:%M')}"
-    else:
-        return f"через {days} дн. о {target_dt.strftime('%H:%M')}"
+    return f"через {calendar_days} дн. о {target_dt.strftime('%H:%M')}"
+
+def _format_lesson_countdown(target_dt: datetime, now_dt: datetime) -> str:
+    """Короткий текст зворотного відліку для сьогоднішніх уроків."""
+    diff_seconds = int((target_dt - now_dt).total_seconds())
+    if diff_seconds <= 0:
+        return "зараз"
+    total_minutes = max(1, (diff_seconds + 59) // 60)
+    hours, minutes = divmod(total_minutes, 60)
+    if hours == 0:
+        return f"через {minutes} хв"
+    if minutes == 0:
+        return f"через {hours} год"
+    return f"через {hours} год {minutes} хв"
+
+
+def _collect_today_lessons(db: Session, p_settings) -> list[dict]:
+    """Збирає список сьогоднішніх уроків із локального розкладу (з урахуванням перенесень)."""
+    now_kyiv = datetime.now(KYIV_TZ)
+    today = now_kyiv.date()
+    today_iso = today.isoformat()
+    default_duration = (p_settings.default_duration_minutes if p_settings else 90) or 90
+    all_lessons = db.query(ParentReportLesson).order_by(
+        ParentReportLesson.row_order,
+        ParentReportLesson.start_time,
+    ).all()
+
+    items = []
+    for lesson in all_lessons:
+        duration = lesson.duration_minutes or default_duration
+        postponed_start = _parse_iso_datetime(getattr(lesson, "postponed_start_at", None))
+        is_postponed = False
+        start_dt = None
+
+        if postponed_start:
+            if postponed_start.date() == today:
+                start_dt = postponed_start
+                is_postponed = True
+            elif (getattr(lesson, "postponed_from_date", None) or "").strip() == today_iso:
+                # Урок перенесено із сьогодні на іншу дату — не дублюємо його сьогодні
+                continue
+
+        if start_dt is None:
+            day_key = _normalize_day(lesson.day or "")
+            weekday = WEEKDAY_MAP.get(day_key)
+            if weekday != today.weekday():
+                continue
+            start_time_str = _normalize_time(lesson.start_time or "")
+            try:
+                hour, minute = [int(part) for part in start_time_str.split(":", 1)]
+            except Exception:
+                continue
+            start_dt = datetime.combine(today, dt_time(hour, minute), tzinfo=KYIV_TZ)
+
+        end_dt = start_dt + timedelta(minutes=duration)
+        if now_kyiv < start_dt:
+            status = "upcoming"
+            time_left = _format_lesson_countdown(start_dt, now_kyiv)
+        elif now_kyiv < end_dt:
+            status = "in_progress"
+            time_left = f"до {end_dt.strftime('%H:%M')}"
+        else:
+            status = "finished"
+            time_left = f"завершився о {end_dt.strftime('%H:%M')}"
+
+        delivery = _blocking_report_run(db, lesson, today)
+        report_sent = bool(
+            _lesson_date_is_closed(lesson, today)
+            or (delivery and delivery.status == "success")
+        )
+        tg = _telegram_group_for_lesson(db, lesson)
+        items.append({
+            "lesson_id": lesson.id,
+            "group_name": lesson.group_name or "",
+            "course": lesson.course or "",
+            "lesson_code": lesson.lesson_code or "",
+            "lesson_title": lesson.lesson_title or lesson.topic or "",
+            "start_time": start_dt.strftime("%H:%M"),
+            "end_time": end_dt.strftime("%H:%M"),
+            "start_at": start_dt.isoformat(),
+            "end_at": end_dt.isoformat(),
+            "status": status,
+            "time_left": time_left,
+            "is_paused": bool(lesson.is_paused),
+            "is_postponed": is_postponed,
+            "report_sent": report_sent,
+            "telegram_group_id": tg.id if tg else None,
+            "telegram_group_name": tg.name if tg else "",
+            "mapping_ready": bool(tg),
+            "lesson_run_date": today_iso,
+            "extra_makeup_students": _active_extra_makeup_students(lesson, today),
+        })
+
+    items.sort(key=lambda entry: entry["start_at"])
+    return items
+
 
 @router.get("/stats", response_model=DashboardStatsResponse)
 def get_dashboard_stats(db: Session = Depends(get_db)):
@@ -122,6 +223,7 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
             "lesson_date": str(item.get("lesson_date") or ""),
             "start_time": item.get("start_time") or "",
             "absents": item.get("absents") or "",
+            "extra_makeup_students": item.get("extra_makeup_students") or "",
             "lesson_run_date": item.get("lesson_run_date") or "",
             "manual_required": bool(item.get("manual_required")),
             "manual_reason": item.get("manual_reason") or "",
@@ -188,6 +290,8 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         "next_auto_report": next_auto,
     }
 
+    today_lessons = _collect_today_lessons(db, p_settings)
+
     return {
         "is_connected": is_connected,
         "total_groups": total_groups,
@@ -198,4 +302,5 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         "logika_teacher_name": logika_teacher_name,
         "logika_login": logika_login,
         "reports_info": reports_info,
+        "today_lessons": today_lessons,
     }

@@ -1,10 +1,10 @@
 .card.integration-status-card {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 9px;
     min-width: 0;
     margin-bottom: 0;
-    padding: 10px 14px;
+    padding: 7px 11px;
     border-left: 3px solid var(--status-color);
     border-radius: 10px;
     color: var(--text-primary);
@@ -39,30 +39,51 @@
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    padding: 7px;
+    padding: 6px;
     border-radius: 8px;
     color: var(--status-color);
     background: var(--status-background);
 }
 
 .integration-status-content { min-width: 0; flex: 1; }
-.integration-status-label,
-.integration-status-title,
-.integration-status-detail { display: block; }
-.integration-status-label { color: var(--text-secondary); font-size: 0.78rem; margin-bottom: 2px; }
-.integration-status-title { font-size: 1rem; font-weight: 600; line-height: 1.2; }
-.integration-status-loading .integration-status-title { font-size: 0.95rem; }
-.integration-status-detail {
-    margin-top: 2px;
+.integration-status-label {
+    display: block;
     color: var(--text-secondary);
     font-size: 0.72rem;
-    line-height: 1.35;
-    overflow-wrap: anywhere;
+    line-height: 1.15;
+    margin-bottom: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.integration-status-main-row {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+}
+.integration-status-title {
+    font-size: 0.94rem;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+.integration-status-loading .integration-status-title { font-size: 0.9rem; }
+.integration-status-detail {
+    min-width: 0;
+    flex: 1;
+    color: var(--text-secondary);
+    font-size: 0.72rem;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .integration-status-spinner {
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     box-sizing: border-box;
     border: 2px solid var(--status-background);
     border-top-color: currentColor;

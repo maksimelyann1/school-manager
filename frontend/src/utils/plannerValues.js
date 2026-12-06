@@ -1,3 +1,11 @@
+// Палітра кольорів подій та задач (сумісна з Google Calendar)
+export const PLANNER_COLORS = [
+    ['Лавандовий', '#a4bdfc'], ['Шавлія', '#7ae7bf'], ['Виноградний', '#dbadff'],
+    ['Фламінго', '#ff887c'], ['Банановий', '#fbd75b'], ['Мандариновий', '#ffb878'],
+    ['Бірюзовий', '#46d6db'], ['Графітовий', '#e1e1e1'], ['Чорничний', '#5484ed'],
+    ['Базиліковий', '#51b749'], ['Томатний', '#dc2127'],
+]
+
 export function writablePlannerCalendars(google) {
     return (google?.calendars || []).filter(calendar => calendar.visible && calendar.writable &&
         (!calendar.connection_state || ['connected', 'error'].includes(calendar.connection_state)))
@@ -29,7 +37,7 @@ export function plannerReminderPayload(current, defaults, override, dirty) {
 export function plannerEditorValues(form, current, attendees) {
     const keys = ['title', 'description', 'location', 'recurrence', 'attendees', 'meet_requested',
         'kind', 'date', 'time', 'end_date', 'end_time', 'timezone', 'fold', 'parent_id',
-        'google_enabled', 'google_calendar_id']
+        'google_enabled', 'google_calendar_id', 'color']
     const values = Object.fromEntries(keys.filter(key => form[key] !== undefined).map(key => [
         key, form[key] === '' && !['title', 'description', 'location'].includes(key) ? null : form[key],
     ]))

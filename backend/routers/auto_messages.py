@@ -900,6 +900,218 @@ def get_all_auto_messages(db: Session = Depends(get_db)):
     return [_serialize_auto_message(auto_msg) for auto_msg in auto_messages]
 
 
+@router.get("/{auto_message_id}", response_model=AutoMessageResponse)
+def get_auto_message(auto_message_id: int, db: Session = Depends(get_db)):
+    """Повертає повні дані окремого автоповідомлення для перегляду й редагування."""
+    auto_msg = _auto_message_query(db).filter(AutoMessage.id == auto_message_id).first()
+    if not auto_msg:
+        raise HTTPException(status_code=404, detail="Автоповідомлення не знайдено")
+    return _serialize_auto_message(auto_msg)
+
+
+@router.post("/{auto_message_id}/send-now")
+async def send_auto_message_now(auto_message_id: int, db: Session = Depends(get_db)):
+    """Миттєво відправляє вміст автоповідомлення у групу, не змінюючи розклад."""
+    if not pyrogram_manager.is_connected:
+        raise HTTPException(status_code=400, detail="Telegram не підключено. Авторизуйтесь у Налаштуваннях.")
+
+    auto_msg = _auto_message_query(db).filter(AutoMessage.id == auto_message_id).first()
+    if not auto_msg:
+        raise HTTPException(status_code=404, detail="Автоповідомлення не знайдено")
+
+    group = db.query(Group).filter(Group.id == auto_msg.group_id).first()
+    if not group:
+        raise HTTPException(status_code=404, detail="Групу не знайдено")
+
+    file_data_list = _file_data_from_auto_message(auto_msg)
+    sticker_items = _stickers_from_auto_message(auto_msg)
+    text = (auto_msg.message or "").strip()
+    if not text and not file_data_list and not sticker_items:
+        raise HTTPException(status_code=400, detail="Немає тексту, файлів або наліпок для відправки")
+
+    result = await send_pyrogram_message(
+        group.telegram_id,
+        auto_msg.message or "",
+        file_data_list if file_data_list else None,
+        prefer_cached=False,
+        sticker_file_ids=sticker_items,
+        queue_label=f"Швидка відправка: {group.name}",
+    )
+    if not result["ok"] and _is_peer_id_error(result.get("description", "")):
+        await pyrogram_manager.warm_dialogs_now(limit=1000, min_interval=10)
+        result = await send_pyrogram_message(
+            group.telegram_id,
+            auto_msg.message or "",
+            file_data_list if file_data_list else None,
+            prefer_cached=False,
+            sticker_file_ids=sticker_items,
+            queue_label=f"Швидка відправка: {group.name}",
+        )
+
+    if not result["ok"]:
+        detail = result.get("description") or "Не вдалося відправити повідомлення"
+        log_event("WARNING", "AutoMsg", f"Швидка відправка #{auto_message_id} у '{group.name}' не вдалася: {detail}")
+        raise HTTPException(status_code=502, detail=detail)
+
+    log_event("INFO", "AutoMsg", f"Швидка відправка розсилки #{auto_message_id} у '{group.name}' виконана успішно")
+    return {"ok": True, "message": f"Повідомлення відправлено у '{group.name}'"}
+
+
+@router.post("/bulk")
+async def create_bulk_auto_messages(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Створює однакові автоповідомлення одразу для кількох вибраних груп."""
+    content_type = request.headers.get("content-type", "")
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        raw_group_ids = form.get("group_ids") or "[]"
+        try:
+            group_ids = json.loads(raw_group_ids)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Неправильний формат group_ids")
+        stored_raw = form.get("stored_files") or "[]"
+        try:
+            stored_files = json.loads(stored_raw)
+            if not isinstance(stored_files, list):
+                raise ValueError("stored_files must be a list")
+        except Exception:
+            raise HTTPException(status_code=400, detail="Неправильний формат stored_files")
+        stickers = _parse_stickers_payload(form.get("stickers") or "[]")
+        uploads = [item for item in form.getlist("files") if getattr(item, "filename", None)]
+        try:
+            repeat_count = int(form.get("repeat_count") or 0)
+        except Exception:
+            repeat_count = 0
+        base_payload = {
+            "message": str(form.get("message") or "").strip(),
+            "send_time": str(form.get("send_time") or "").strip(),
+            "send_day": str(form.get("send_day") or "").strip(),
+            "repeat_count": repeat_count,
+            "files": uploads,
+            "stored_files": stored_files,
+            "stickers": stickers,
+        }
+    else:
+        data = await request.json()
+        group_ids = data.get("group_ids") or []
+        base_payload = {
+            "message": str(data.get("message") or "").strip(),
+            "send_time": str(data.get("send_time") or "").strip(),
+            "send_day": str(data.get("send_day") or "").strip(),
+            "repeat_count": int(data.get("repeat_count") or 0),
+            "files": [],
+            "stored_files": data.get("stored_files") or [],
+            "stickers": _parse_stickers_payload(data.get("stickers") or []),
+        }
+
+    if not isinstance(group_ids, list):
+        raise HTTPException(status_code=400, detail="group_ids має бути списком")
+    unique_group_ids = []
+    seen_ids = set()
+    for raw_id in group_ids:
+        try:
+            gid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if gid > 0 and gid not in seen_ids:
+            seen_ids.add(gid)
+            unique_group_ids.append(gid)
+
+    if not unique_group_ids:
+        raise HTTPException(status_code=400, detail="Виберіть хоча б одну групу")
+
+    _validate_payload({**base_payload, "group_id": unique_group_ids[0]})
+    base_payload["send_day"] = _normalize_send_day(base_payload["send_day"])
+
+    groups = db.query(Group).filter(Group.id.in_(unique_group_ids)).all()
+    groups_by_id = {g.id: g for g in groups}
+    missing = [gid for gid in unique_group_ids if gid not in groups_by_id]
+    if missing:
+        raise HTTPException(status_code=404, detail="Деякі з вибраних груп не знайдено")
+
+    created_records = []
+    created_file_paths = []
+    reusable_upload_refs = []
+
+    try:
+        for index, gid in enumerate(unique_group_ids):
+            db_auto_msg = AutoMessage(
+                group_id=gid,
+                message=base_payload["message"],
+                send_time=base_payload["send_time"],
+                send_day=base_payload["send_day"],
+                repeat_count=base_payload["repeat_count"],
+                stickers=json.dumps(base_payload["stickers"], ensure_ascii=False),
+            )
+            db.add(db_auto_msg)
+            db.flush()
+
+            # Для першої групи зберігаємо завантажені файли з потоку, для наступних — копіюємо з диска
+            if index == 0 and base_payload["files"]:
+                for file_idx, upload in enumerate(base_payload["files"]):
+                    file_data = await save_upload_to_auto_message(upload, file_idx)
+                    created_file_paths.append(auto_message_file_path(file_data["stored_filename"]))
+                    db.add(AutoMessageFile(auto_message_id=db_auto_msg.id, **file_data))
+                    reusable_upload_refs.append({
+                        "storage": "auto",
+                        "stored_filename": file_data["stored_filename"],
+                        "filename": file_data["original_filename"],
+                        "type": file_data["content_type"],
+                        "size": file_data["size"],
+                    })
+            elif reusable_upload_refs:
+                _add_auto_message_stored_files(
+                    db,
+                    db_auto_msg,
+                    reusable_upload_refs,
+                    start_order=0,
+                    created_paths=created_file_paths,
+                )
+
+            if base_payload["stored_files"]:
+                _add_auto_message_stored_files(
+                    db,
+                    db_auto_msg,
+                    base_payload["stored_files"],
+                    start_order=len(base_payload["files"]),
+                    created_paths=created_file_paths,
+                )
+
+            created_records.append(db_auto_msg.id)
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        for path in created_file_paths:
+            remove_file_quiet(path)
+        raise
+
+    serialized = []
+    telegram_queued = bool(pyrogram_manager.is_connected)
+    for msg_id in created_records:
+        auto_msg = _auto_message_query(db).filter(AutoMessage.id == msg_id).first()
+        if not auto_msg:
+            continue
+        schedule_auto_message(auto_msg)
+        if telegram_queued:
+            background_tasks.add_task(schedule_created_auto_message_in_telegram, auto_msg.id)
+        serialized.append(_serialize_auto_message(auto_msg))
+
+    log_event(
+        "INFO",
+        "AutoMsg",
+        f"Масове створення автоповідомлень: додано {len(serialized)} розсилок",
+    )
+    return {
+        "created": serialized,
+        "created_count": len(serialized),
+        "message": f"Створено автоповідомлень: {len(serialized)}",
+    }
+
+
 @router.post("/", response_model=AutoMessageResponse)
 async def create_auto_message(
     request: Request,
@@ -1008,12 +1220,58 @@ async def delete_auto_message(auto_message_id: int, db: Session = Depends(get_db
 
 
 @router.put("/{auto_message_id}", response_model=AutoMessageResponse)
-async def update_auto_message(auto_message_id: int, payload: AutoMessageUpdatePayload, db: Session = Depends(get_db)):
+async def update_auto_message(auto_message_id: int, request: Request, db: Session = Depends(get_db)):
+    """Оновлює автоповідомлення (підтримує JSON та multipart/form-data з файлами і наліпками)."""
     db_auto_msg = _auto_message_query(db).filter(AutoMessage.id == auto_message_id).first()
     if not db_auto_msg:
         raise HTTPException(status_code=404, detail="Автоповідомлення не знайдено")
 
-    data = payload.model_dump(exclude_unset=True)
+    content_type = request.headers.get("content-type", "")
+    uploads = []
+    stored_files = []
+    keep_file_ids = None
+    new_stickers = None
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        data = {}
+        if "message" in form:
+            data["message"] = str(form.get("message") or "")
+        if "send_time" in form:
+            data["send_time"] = str(form.get("send_time") or "")
+        if "send_day" in form:
+            data["send_day"] = str(form.get("send_day") or "")
+        if "repeat_count" in form and form.get("repeat_count") not in (None, ""):
+            try:
+                data["repeat_count"] = int(form.get("repeat_count"))
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Некоректна кількість повторів")
+        if "keep_file_ids" in form:
+            try:
+                parsed_keep = json.loads(form.get("keep_file_ids") or "[]")
+                if not isinstance(parsed_keep, list):
+                    raise ValueError("keep_file_ids must be list")
+                keep_file_ids = {int(fid) for fid in parsed_keep}
+            except Exception:
+                raise HTTPException(status_code=400, detail="Неправильний формат keep_file_ids")
+        if "stored_files" in form:
+            try:
+                parsed_stored = json.loads(form.get("stored_files") or "[]")
+                if not isinstance(parsed_stored, list):
+                    raise ValueError("stored_files must be list")
+                stored_files = parsed_stored
+            except Exception:
+                raise HTTPException(status_code=400, detail="Неправильний формат stored_files")
+        if "stickers" in form:
+            new_stickers = _parse_stickers_payload(form.get("stickers") or "[]")
+        uploads = [item for item in form.getlist("files") if getattr(item, "filename", None)]
+    else:
+        raw_body = await request.json()
+        payload = AutoMessageUpdatePayload(**raw_body)
+        data = payload.model_dump(exclude_unset=True)
+        if "stickers" in raw_body:
+            new_stickers = _parse_stickers_payload(raw_body.get("stickers") or [])
+
     if "message" in data and data["message"] is not None:
         db_auto_msg.message = str(data["message"]).strip()
     if "send_time" in data and data["send_time"] is not None:
@@ -1032,40 +1290,100 @@ async def update_auto_message(auto_message_id: int, payload: AutoMessageUpdatePa
             raise HTTPException(status_code=400, detail="Кількість повторів не може бути від'ємною")
         db_auto_msg.repeat_count = repeat_count
 
-    if not (db_auto_msg.message or "").strip() and not db_auto_msg.files and not _stickers_from_auto_message(db_auto_msg):
-        raise HTTPException(status_code=400, detail="Додайте текст, файл або наліпку")
+    attachments_changed = False
+    created_file_paths = []
+    removed_file_paths = []
 
-    group = db.query(Group).filter(Group.id == db_auto_msg.group_id).first()
-    if not group:
-        raise HTTPException(status_code=404, detail="Групу не знайдено")
+    if new_stickers is not None:
+        old_stickers = _stickers_from_auto_message(db_auto_msg)
+        if new_stickers != old_stickers:
+            attachments_changed = True
+        db_auto_msg.stickers = json.dumps(new_stickers, ensure_ascii=False)
 
-    edited_in_telegram = False
-    if db_auto_msg.is_active:
-        target_datetime = _next_target_datetime(db_auto_msg)
-        if not target_datetime:
-            raise HTTPException(status_code=400, detail="Некоректний день або час відправки")
+    try:
+        kept_files = list(db_auto_msg.files)
+        if keep_file_ids is not None:
+            kept_files = []
+            for file_item in list(db_auto_msg.files):
+                if file_item.id in keep_file_ids:
+                    kept_files.append(file_item)
+                else:
+                    attachments_changed = True
+                    removed_file_paths.append(auto_message_file_path(file_item.stored_filename))
+                    db.delete(file_item)
+            for order_idx, file_item in enumerate(kept_files):
+                file_item.file_order = order_idx
 
-        if getattr(db_auto_msg, "scheduled_message_id", None):
-            try:
-                edited_in_telegram = await _edit_scheduled_telegram_message(db_auto_msg, group, target_datetime)
-            except Exception as error:
-                db.rollback()
-                log_event("WARNING", "AutoMsg", f"Не вдалося оновити відкладене повідомлення #{auto_message_id} у Telegram: {error}")
-                raise HTTPException(status_code=502, detail=f"Не вдалося оновити повідомлення в Telegram: {error}") from error
+        next_order = len(kept_files)
+        if uploads:
+            attachments_changed = True
+            await _add_auto_message_uploads(
+                db,
+                db_auto_msg,
+                uploads,
+                start_order=next_order,
+                created_paths=created_file_paths,
+            )
+            next_order += len(uploads)
+        if stored_files:
+            attachments_changed = True
+            _add_auto_message_stored_files(
+                db,
+                db_auto_msg,
+                stored_files,
+                start_order=next_order,
+                created_paths=created_file_paths,
+            )
 
-        if not edited_in_telegram:
-            db_auto_msg.last_scheduled_for = None
-            db_auto_msg.scheduled_message_id = None
-            db_auto_msg.scheduled_target_at = None
+        db.flush()
+        remaining_files_count = len(kept_files) + len(uploads) + len(stored_files)
+        if not (db_auto_msg.message or "").strip() and remaining_files_count == 0 and not _stickers_from_auto_message(db_auto_msg):
+            raise HTTPException(status_code=400, detail="Додайте текст, файл або наліпку")
 
-    db.commit()
-    db.refresh(db_auto_msg)
+        group = db.query(Group).filter(Group.id == db_auto_msg.group_id).first()
+        if not group:
+            raise HTTPException(status_code=404, detail="Групу не знайдено")
+
+        edited_in_telegram = False
+        if db_auto_msg.is_active:
+            target_datetime = _next_target_datetime(db_auto_msg)
+            if not target_datetime:
+                raise HTTPException(status_code=400, detail="Некоректний день або час відправки")
+
+            if getattr(db_auto_msg, "scheduled_message_id", None) and not attachments_changed:
+                try:
+                    edited_in_telegram = await _edit_scheduled_telegram_message(db_auto_msg, group, target_datetime)
+                except Exception as error:
+                    raise HTTPException(status_code=502, detail=f"Не вдалося оновити повідомлення в Telegram: {error}") from error
+
+            if not edited_in_telegram:
+                # Прибираємо старе відкладене повідомлення в Telegram (напр., якщо змінилися файли/наліпки), щоб уникнути дубліката.
+                if getattr(db_auto_msg, "scheduled_message_id", None):
+                    try:
+                        await _delete_scheduled_telegram_message(db_auto_msg, group)
+                    except Exception as error:
+                        log_event("WARNING", "AutoMsg", f"Не вдалося прибрати попереднє відкладене повідомлення #{auto_message_id} у Telegram: {error}")
+                db_auto_msg.last_scheduled_for = None
+                db_auto_msg.scheduled_message_id = None
+                db_auto_msg.scheduled_target_at = None
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        for path in created_file_paths:
+            remove_file_quiet(path)
+        raise
+
+    for path in removed_file_paths:
+        remove_file_quiet(path)
+
+    db_auto_msg = _auto_message_query(db).filter(AutoMessage.id == auto_message_id).first()
 
     if db_auto_msg.is_active:
         schedule_auto_message(db_auto_msg)
         if not edited_in_telegram and pyrogram_manager.is_connected:
             await schedule_created_auto_message_in_telegram(db_auto_msg.id)
-            db.refresh(db_auto_msg)
+            db_auto_msg = _auto_message_query(db).filter(AutoMessage.id == auto_message_id).first()
 
     log_event("INFO", "AutoMsg", f"Автоповідомлення #{auto_message_id} оновлено")
     return _serialize_auto_message(db_auto_msg)

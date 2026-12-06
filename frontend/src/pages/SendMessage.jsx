@@ -1,26 +1,68 @@
 import { useState, useEffect, useRef } from 'react'
+import { useLocation } from 'react-router-dom'
 import { saveFilesToDB, getFilesFromDB, deleteOldFilesFromDB } from '../utils/db'
+import { clearDraft, readDraft, writeDraft } from '../utils/draftStorage'
 import { getSearchVariations } from '../utils/search'
 import HistoryFileChip from '../components/HistoryFileChip'
 import MessageComposer from '../components/MessageComposer'
 import StickerPreview from '../components/StickerPreview'
+import TelegramScheduledPanel from '../components/TelegramScheduledPanel'
 import TelegramSendIcon from '../components/TelegramSendIcon'
 import { useToast } from '../components/ToastProvider'
-import { AppSelect } from '../components/FormControls'
+import { AppSelect, TimePicker } from '../components/FormControls'
 import { useClipboardFiles } from '../hooks/useClipboardFiles'
 import { useDragDropFiles } from '../hooks/useDragDropFiles'
 import { useApi } from '../hooks/useApi'
 import { getFileName, getFileType, isServerFile, stickerKey, toServerFile } from '../utils/fileInputs'
 
+const SEND_MESSAGE_DRAFT_KEY = 'send_message'
+
 // URL бекенду
 const HISTORY_RETENTION_DAYS = 7
 
+// Повертає сьогоднішню дату у форматі YYYY-MM-DD за локальним часом користувача
+const getLocalTodayIso = () => {
+    const now = new Date()
+    const pad = (num) => String(num).padStart(2, '0')
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+}
+
+// Формує зручну дату та час за замовчуванням для відкладеного повідомлення (+1 година, кратно 5 хв)
+const getDefaultScheduleDateTime = () => {
+    const target = new Date(Date.now() + 60 * 60 * 1000)
+    const minutes = Math.ceil(target.getMinutes() / 5) * 5
+    target.setMinutes(minutes, 0, 0)
+    const pad = (num) => String(num).padStart(2, '0')
+    return {
+        date: `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}`,
+        time: `${pad(target.getHours())}:${pad(target.getMinutes())}`,
+    }
+}
+
+const formatSchedulePreview = (dateStr, timeStr) => {
+    if (!dateStr || !timeStr) return ''
+    const parsed = new Date(`${dateStr}T${timeStr}`)
+    if (Number.isNaN(parsed.getTime())) return `${dateStr} ${timeStr}`
+    return parsed.toLocaleString('uk-UA', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+    })
+}
+
 function SendMessage() {
+    const location = useLocation()
+    const initialDraftRef = useRef(readDraft(SEND_MESSAGE_DRAFT_KEY))
+    const initialDraft = initialDraftRef.current
     const [groups, setGroups] = useState([])
     const [categories, setCategories] = useState([])
     const [categoryFilter, setCategoryFilter] = useState(null) // null = всі, id = конкретна категорія
     const [selectedGroups, setSelectedGroups] = useState([])
-    const [message, setMessage] = useState('')
+    const [message, setMessage] = useState(() => initialDraft?.message || '')
+    const [draftRestored, setDraftRestored] = useState(() => Boolean(initialDraft?.message?.trim()))
+    const [scheduledRefreshToken, setScheduledRefreshToken] = useState(0)
     const [loading, setLoading] = useState(false)
     const [sending, setSending] = useState(false)
     const { showToast } = useToast()
@@ -44,6 +86,12 @@ function SendMessage() {
     const [renameCategoryName, setRenameCategoryName] = useState('')
     const [draggedGroupIds, setDraggedGroupIds] = useState([])
     const [dragOverCategory, setDragOverCategory] = useState(null)
+    // Стан відкладеного повідомлення в Telegram
+    const [isScheduled, setIsScheduled] = useState(() => Boolean(initialDraft?.isScheduled))
+    const [scheduleDate, setScheduleDate] = useState(() => initialDraft?.scheduleDate || '')
+    const [scheduleTime, setScheduleTime] = useState(() => initialDraft?.scheduleTime || '')
+    const scheduleDateInputRef = useRef(null)
+    const preselectedGroupHandledRef = useRef('')
     const textareaRef = useRef(null)
     const fileInputRef = useRef(null)
     const dropZoneRef = useRef(null)
@@ -94,6 +142,39 @@ function SendMessage() {
     useEffect(() => {
         localStorage.setItem('isHistoryExpanded', isHistoryExpanded)
     }, [isHistoryExpanded])
+
+    // Автозбереження чернетки тексту та параметрів відкладеного повідомлення
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            if (message.trim()) {
+                writeDraft(SEND_MESSAGE_DRAFT_KEY, {
+                    message,
+                    isScheduled,
+                    scheduleDate,
+                    scheduleTime,
+                })
+            } else {
+                clearDraft(SEND_MESSAGE_DRAFT_KEY)
+                setDraftRestored(false)
+            }
+        }, 300)
+        return () => clearTimeout(timer)
+    }, [message, isScheduled, scheduleDate, scheduleTime])
+
+    // Якщо перейшли з Головної («Написати» в уроках сьогодні) — одразу виділяємо потрібну групу
+    useEffect(() => {
+        const params = new URLSearchParams(location.search)
+        const groupIdParam = params.get('group_id')
+        if (!groupIdParam || groups.length === 0 || preselectedGroupHandledRef.current === location.search) return
+        const targetId = Number(groupIdParam)
+        const matched = groups.find((g) => Number(g.id) === targetId)
+        if (matched) {
+            preselectedGroupHandledRef.current = location.search
+            setSelectedGroups((prev) => (prev.includes(matched.id) ? prev : [...prev, matched.id]))
+            setIsGroupsExpanded(true)
+            setAlert({ type: 'info', text: `Вибрано групу: ${matched.name}` })
+        }
+    }, [location.search, groups])
 
     useEffect(() => {
         const closeMenu = () => {
@@ -474,6 +555,30 @@ function SendMessage() {
         setSelectedStickers(prev => prev.filter(sticker => stickerKey(sticker) !== key))
     }
 
+    // Перемикання режиму відкладених повідомлень Telegram
+    const toggleScheduleMode = () => {
+        setIsScheduled((prev) => {
+            const next = !prev
+            if (next && (!scheduleDate || !scheduleTime)) {
+                const defaults = getDefaultScheduleDateTime()
+                setScheduleDate(defaults.date)
+                setScheduleTime(defaults.time)
+            }
+            return next
+        })
+    }
+
+    const openScheduleDatePicker = () => {
+        const input = scheduleDateInputRef.current
+        if (!input) return
+        input.focus()
+        if (typeof input.showPicker === 'function') {
+            try {
+                input.showPicker()
+            } catch (_) {}
+        }
+    }
+
     // Відправка повідомлення
     const sendMessage = async () => {
         if (selectedGroups.length === 0) {
@@ -483,6 +588,22 @@ function SendMessage() {
         if (!message.trim() && selectedFiles.length === 0 && selectedStickers.length === 0) {
             setAlert({ type: 'error', text: 'Введіть текст повідомлення, додайте файли або виберіть наліпку!' })
             return
+        }
+
+        let scheduleIso = ''
+        let scheduleLabel = ''
+        if (isScheduled) {
+            if (!scheduleDate || !scheduleTime) {
+                setAlert({ type: 'warning', text: 'Вкажіть дату та час для відкладеного повідомлення' })
+                return
+            }
+            const targetDate = new Date(`${scheduleDate}T${scheduleTime}`)
+            if (Number.isNaN(targetDate.getTime()) || targetDate.getTime() < Date.now() + 30 * 1000) {
+                setAlert({ type: 'warning', text: 'Оберіть дату та час у майбутньому (мінімум через 1 хвилину)' })
+                return
+            }
+            scheduleIso = `${scheduleDate}T${scheduleTime}`
+            scheduleLabel = formatSchedulePreview(scheduleDate, scheduleTime)
         }
 
         setSending(true)
@@ -495,6 +616,9 @@ function SendMessage() {
             const formData = new FormData()
             formData.append('group_ids', JSON.stringify(selectedGroups))
             formData.append('message', message)
+            if (scheduleIso) {
+                formData.append('schedule_date', scheduleIso)
+            }
             
             const storedFiles = []
             selectedFiles.forEach(file => {
@@ -534,6 +658,7 @@ function SendMessage() {
                     id: historyId,
                     timestamp: historyId,
                     dateStr: new Date().toLocaleString('uk-UA'),
+                    scheduledFor: scheduleLabel || null,
                     message: message,
                     files: selectedFiles.map(getFileName),
                     stickers: selectedStickers.map(sticker => ({
@@ -577,24 +702,34 @@ function SendMessage() {
                 if (failedResults.length === 0) {
                     setAlert({
                         type: 'success',
-                        text: `✅ Повідомлення успішно відправлено у всі ${successCount} груп!${elapsed}`
+                        text: scheduleLabel
+                            ? `⏰ Відкладене повідомлення на ${scheduleLabel} додано в Telegram у всі ${successCount} груп!${elapsed}`
+                            : `✅ Повідомлення успішно відправлено у всі ${successCount} груп!${elapsed}`
                     })
                 } else {
                     const failedNames = failedResults.map(r => r.group_name).join(', ')
                     setAlert({
                         type: failedResults.length === result.results.length ? 'error' : 'warning',
-                        text: `Відправлено у ${successCount} з ${result.results.length} груп${elapsed}. Помилки: ${failedNames}`
+                        text: scheduleLabel
+                            ? `Заплановано у ${successCount} з ${result.results.length} груп${elapsed}. Помилки: ${failedNames}`
+                            : `Відправлено у ${successCount} з ${result.results.length} груп${elapsed}. Помилки: ${failedNames}`
                     })
                 }
                 setMessage('')
                 setSelectedGroups([])
                 setSelectedFiles([])
                 setSelectedStickers([])
+                setIsScheduled(false)
+                setDraftRestored(false)
+                clearDraft(SEND_MESSAGE_DRAFT_KEY)
+                if (scheduleLabel) {
+                    setScheduledRefreshToken((prev) => prev + 1)
+                }
         } catch (error) {
             if (error.name === 'AbortError') {
                 setAlert({ type: 'error', text: 'Перевищено час очікування (10 хв). Спробуйте відправити менший обсяг файлів.' })
             } else {
-                setAlert({ type: 'error', text: 'Помилка підключення до сервера' })
+                setAlert({ type: 'error', text: error.message || 'Помилка підключення до сервера' })
             }
         } finally {
             clearTimeout(timeoutId)
@@ -881,9 +1016,8 @@ function SendMessage() {
 
             {/* Текст повідомлення */}
             <div className="card">
-                <h3 className="card-title" style={{ marginBottom: '16px' }}>{'\u0422\u0435\u043a\u0441\u0442 \u043f\u043e\u0432\u0456\u0434\u043e\u043c\u043b\u0435\u043d\u043d\u044f \u0442\u0430 \u0444\u0430\u0439\u043b\u0438'}</h3>
-
                 <MessageComposer
+                    headerTitle={'\u0422\u0435\u043a\u0441\u0442 \u043f\u043e\u0432\u0456\u0434\u043e\u043c\u043b\u0435\u043d\u043d\u044f \u0442\u0430 \u0444\u0430\u0439\u043b\u0438'}
                     value={message}
                     setValue={setMessage}
                     context="message"
@@ -947,25 +1081,116 @@ function SendMessage() {
                 )}
 
 
-                <button
-                    className="btn btn-primary"
-                    onClick={sendMessage}
-                    disabled={sending}
-                    style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}
-                >
-                    {sending ? (
-                        <>
-                            <span className="spinner" style={{ width: '18px', height: '18px', borderWidth: '2px' }}></span>
-                            {`Відправка у ${selectedGroups.length} груп...`}
-                        </>
-                    ) : (
-                        <>
-                            <TelegramSendIcon />
-                            {`Відправити${selectedGroups.length > 0 ? ` (${selectedGroups.length})` : ''}${selectedStickers.length > 0 ? ` • наліпок: ${selectedStickers.length}` : ''}`}
-                        </>
+                <div className="send-message-footer">
+                    <div className="send-message-actions-row">
+                        <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={sendMessage}
+                            disabled={sending}
+                            style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}
+                        >
+                            {sending ? (
+                                <>
+                                    <span className="spinner" style={{ width: '18px', height: '18px', borderWidth: '2px' }}></span>
+                                    {isScheduled
+                                        ? `Планування у ${selectedGroups.length} груп...`
+                                        : `Відправка у ${selectedGroups.length} груп...`}
+                                </>
+                            ) : (
+                                <>
+                                    <TelegramSendIcon />
+                                    {`${isScheduled ? 'Відправити у відкладені' : 'Відправити'}${selectedGroups.length > 0 ? ` (${selectedGroups.length})` : ''}${selectedStickers.length > 0 ? ` • наліпок: ${selectedStickers.length}` : ''}`}
+                                </>
+                            )}
+                        </button>
+
+                        <button
+                            type="button"
+                            className={`btn btn-secondary send-schedule-toggle ${isScheduled ? 'active' : ''}`}
+                            onClick={toggleScheduleMode}
+                            disabled={sending}
+                            aria-pressed={isScheduled}
+                            title="Одразу відправити повідомлення у «Відкладені» Telegram на вибрану дату й час"
+                        >
+                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                                <circle cx="12" cy="12" r="9" />
+                                <path d="M12 7v5l3 2" />
+                            </svg>
+                            <span>Відкладені повідомлення</span>
+                        </button>
+
+                        {isScheduled && (
+                            <div className="send-schedule-picker">
+                                <span className="parents-date-input send-schedule-date">
+                                    <input
+                                        ref={scheduleDateInputRef}
+                                        className="form-input"
+                                        type="date"
+                                        value={scheduleDate}
+                                        min={getLocalTodayIso()}
+                                        onChange={(event) => setScheduleDate(event.target.value)}
+                                        disabled={sending}
+                                        aria-label="Дата відкладеного повідомлення"
+                                    />
+                                    <button
+                                        type="button"
+                                        className="parents-date-picker-button"
+                                        onClick={openScheduleDatePicker}
+                                        disabled={sending}
+                                        aria-label="Відкрити календар"
+                                    >
+                                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                                            <rect x="3.5" y="5" width="17" height="15.5" rx="2.5" />
+                                            <path d="M7.5 3.5v4M16.5 3.5v4M3.5 10h17" />
+                                            <path d="M8 14h.01M12 14h.01M16 14h.01M8 17h.01M12 17h.01" />
+                                        </svg>
+                                    </button>
+                                </span>
+                                <TimePicker
+                                    value={scheduleTime || '12:00'}
+                                    onChange={setScheduleTime}
+                                    disabled={sending}
+                                    className="send-schedule-time"
+                                    ariaLabel="Час відкладеного повідомлення"
+                                />
+                            </div>
+                        )}
+                    </div>
+
+                    {isScheduled && scheduleDate && scheduleTime && (
+                        <div className="send-schedule-hint">
+                            ⏰ Повідомлення одразу потрапить у «Відкладені» Telegram на{' '}
+                            <strong>{formatSchedulePreview(scheduleDate, scheduleTime)}</strong> для всіх вибраних груп.
+                        </div>
                     )}
-                </button>
+
+                    {draftRestored && message.trim() && (
+                        <div className="draft-inline-notice">
+                            <span>Чернетку тексту збережено автоматично</span>
+                            <button
+                                type="button"
+                                className="draft-clear-link"
+                                onClick={() => {
+                                    setMessage('')
+                                    setIsScheduled(false)
+                                    setDraftRestored(false)
+                                    clearDraft(SEND_MESSAGE_DRAFT_KEY)
+                                }}
+                            >
+                                Очистити чернетку
+                            </button>
+                        </div>
+                    )}
+                </div>
             </div>
+
+            {/* Єдиний список усіх відкладених повідомлень Telegram */}
+            <TelegramScheduledPanel
+                categories={categories}
+                activeCategoryId={categoryFilter}
+                refreshToken={scheduledRefreshToken}
+            />
 
             {/* Історія відправлень */}
             <div className="card" style={{ marginTop: '20px' }}>
@@ -1011,7 +1236,14 @@ function SendMessage() {
                                         }));
                                         return (
                                         <tr key={item.id}>
-                                            <td style={{ whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>{item.dateStr}</td>
+                                            <td style={{ whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                                                <div>{item.dateStr}</div>
+                                                {item.scheduledFor && (
+                                                    <span className="badge" style={{ marginTop: '4px', display: 'inline-block', background: 'rgba(14,165,233,0.16)', color: '#38bdf8', fontSize: '0.75rem' }}>
+                                                        ⏰ На {item.scheduledFor}
+                                                    </span>
+                                                )}
+                                            </td>
                                             <td style={{ maxWidth: '150px' }}>
                                                 {groupResults.length > 0 ? (
                                                     <div className="history-file-list">

@@ -5,7 +5,10 @@ import { AppSelect } from './FormControls'
 import PlannerDescriptionEditor from './PlannerDescriptionEditor'
 import PlannerRecurrence from './PlannerRecurrence'
 import PlannerReminderControls from './PlannerReminderControls'
-import { plannerEditorValues, plannerGoogleDefaults, plannerReminderDefaults, plannerReminderPayload, writablePlannerCalendars } from '../utils/plannerValues'
+import { clearDraft, readDraft, writeDraft } from '../utils/draftStorage'
+import { PLANNER_COLORS, plannerEditorValues, plannerGoogleDefaults, plannerReminderDefaults, plannerReminderPayload, writablePlannerCalendars } from '../utils/plannerValues'
+
+const plannerDraftKey = (item) => (item?.id ? `planner_editor_${item.id}` : 'planner_editor_new')
 
 export const syncLabels = { local: 'На цьому комп’ютері', synced: 'Синхронізовано', pending: 'Очікує синхронізації', error: 'Помилка синхронізації' }
 export const reminderLabels = { pending: 'Очікує', scheduled: 'Заплановано', sent: 'Відправлено', cancelled: 'Скасовано', cancel_pending: 'Скасування', error: 'Помилка', uncertain: 'Потрібна перевірка', missed: 'Пропущено', elapsed: 'Час нагадування минув' }
@@ -15,29 +18,77 @@ function savedReminderOverride(item) {
     return item.reminder_preferences_inherited ? null : item.reminder_preferences || null
 }
 
-export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
+export default function PlannerEditor({
+    item,
+    anchor,
+    onClose,
+    onChanged,
+    initialGoogleStatus = null,
+    initialReminderSettings = null,
+}) {
     const dialog = useRef(null)
     const fileInput = useRef(null)
     const drag = useRef(null)
     const movedByUser = useRef(false)
     const positionRef = useRef(null)
     const syncPreference = useRef(item.google_enabled)
+    const canUseDraft = !item.read_only && !item.deleted_at && (Boolean(item.id) || (!item.title && !item.parent_id))
+    const initialSavedDraftRef = useRef(canUseDraft ? readDraft(plannerDraftKey(item)) : null)
+    const initialSavedDraft = initialSavedDraftRef.current
+    const draftHasDiff = Boolean(
+        initialSavedDraft
+        && (
+            (initialSavedDraft.title || '') !== (item.title || '')
+            || (initialSavedDraft.description || '') !== (item.description || '')
+            || (initialSavedDraft.location || '') !== (item.location || '')
+        )
+        && ((initialSavedDraft.title || '').trim() || (initialSavedDraft.description || '').trim())
+    )
+    const [draftRestored, setDraftRestored] = useState(draftHasDiff)
     const [expanded, setExpanded] = useState(false)
     const [multipleDays, setMultipleDays] = useState(!!item.end_date && item.end_date !== item.date)
     const [position, setPosition] = useState(null)
     const [current, setCurrent] = useState(item)
-    const [form, setForm] = useState({ title: '', description: '', location: '', recurrence: [], attendees: [], meet_requested: false, kind: 'task', date: '', time: '', end_date: '', end_time: '', timezone: 'Europe/Kyiv', fold: 0, google_enabled: false, ...item })
+    const [form, setForm] = useState(() => {
+        const base = {
+            title: '',
+            description: '',
+            location: '',
+            recurrence: [],
+            attendees: [],
+            meet_requested: false,
+            kind: 'task',
+            date: '',
+            time: '',
+            end_date: '',
+            end_time: '',
+            timezone: 'Europe/Kyiv',
+            fold: 0,
+            google_enabled: false,
+            color: null,
+            ...item,
+            ...(draftHasDiff
+                ? {
+                    title: initialSavedDraft.title ?? item.title ?? '',
+                    description: initialSavedDraft.description ?? item.description ?? '',
+                    location: initialSavedDraft.location ?? item.location ?? '',
+                    color: initialSavedDraft.color !== undefined ? initialSavedDraft.color : (item.color ?? null),
+                }
+                : {}),
+        }
+        return initialGoogleStatus ? plannerGoogleDefaults(base, item, initialGoogleStatus, syncPreference.current) : base
+    })
     const [guestInput, setGuestInput] = useState('')
-    const [google, setGoogle] = useState(null)
-    const [googleLoading, setGoogleLoading] = useState(true)
+    const [google, setGoogle] = useState(initialGoogleStatus)
+    const [googleLoading, setGoogleLoading] = useState(!initialGoogleStatus)
     const [requestId] = useState(() => crypto.randomUUID())
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState('')
     const [relations, setRelations] = useState(null)
     const [attachments, setAttachments] = useState(item.attachments || [])
     const [pendingFiles, setPendingFiles] = useState([])
-    const [reminderSettings, setReminderSettings] = useState(null)
-    const [remindersLoading, setRemindersLoading] = useState(true)
+    const [reminderSettings, setReminderSettings] = useState(initialReminderSettings)
+    const [remindersLoading, setRemindersLoading] = useState(!initialReminderSettings)
     const [reminderOverride, setReminderOverride] = useState(() => savedReminderOverride(item))
     const [reminderDirty, setReminderDirty] = useState(false)
     const syncForm = form.kind === 'event' && guestInput.trim() ? { ...form, google_enabled: true } : form
@@ -90,14 +141,16 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
         return () => controller.abort()
     }, [current.id, current.revision])
     useEffect(() => {
+        if (initialGoogleStatus) return undefined
         const controller = new AbortController()
         api.get('/planner/google/status', { signal: controller.signal }).then(data => {
             setGoogle(data)
             setForm(previous => plannerGoogleDefaults(previous, item, data, syncPreference.current))
         }).catch(() => {}).finally(() => { if (!controller.signal.aborted) setGoogleLoading(false) })
         return () => controller.abort()
-    }, [])
+    }, [initialGoogleStatus])
     useEffect(() => {
+        if (initialReminderSettings) return undefined
         const controller = new AbortController()
         api.get('/planner/reminder-settings', { signal: controller.signal }).then(setReminderSettings).catch(err => {
             if (err.name !== 'AbortError') setError('Не вдалося завантажити типові нагадування. Спробуйте відкрити подію ще раз.')
@@ -105,7 +158,28 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
             if (!controller.signal.aborted) setRemindersLoading(false)
         })
         return () => controller.abort()
-    }, [])
+    }, [initialReminderSettings])
+    // Автозбереження чернетки тексту задачі/події
+    useEffect(() => {
+        if (!canUseDraft || readOnly) return undefined
+        const key = plannerDraftKey(current)
+        const timer = setTimeout(() => {
+            const titleVal = form.title || ''
+            const descVal = form.description || ''
+            const locVal = form.location || ''
+            const unchanged = (
+                titleVal === (current.title || '')
+                && descVal === (current.description || '')
+                && locVal === (current.location || '')
+            )
+            if (unchanged || (!titleVal.trim() && !descVal.trim())) {
+                clearDraft(key)
+            } else {
+                writeDraft(key, { title: titleVal, description: descVal, location: locVal, color: form.color || null })
+            }
+        }, 300)
+        return () => clearTimeout(timer)
+    }, [canUseDraft, readOnly, current, form.title, form.description, form.location, form.color])
     const change = (name, value) => {
         if (name === 'google_enabled') syncPreference.current = value
         if (name === 'kind' && value === 'task') setGuestInput('')
@@ -190,6 +264,8 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
         run(async () => {
             if (current.read_only) return api.put(`/tasks/${current.id}/reminder-preferences`, { revision: current.revision, reminder_preferences: reminderOverride })
             const saved = current.id ? await api.patch(`/tasks/${current.id}`, { ...values, revision: current.revision }) : await api.post('/tasks', { ...values, request_id: requestId })
+            clearDraft(plannerDraftKey(current))
+            setDraftRestored(false)
             setCurrent(saved)
             setReminderOverride(savedReminderOverride(saved))
             setReminderDirty(false)
@@ -206,9 +282,10 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
         }, true)
     }
     return <dialog ref={dialog} className={`planner-dialog ${expanded ? 'planner-dialog--expanded' : 'planner-dialog--compact'}`} style={position || { visibility: 'hidden' }} onCancel={event => { if (busy) event.preventDefault(); else onClose() }} aria-labelledby="planner-editor-title">
-        <form onSubmit={save}>
+        <form onSubmit={save} onKeyDown={event => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !saveDisabled) { event.preventDefault(); save(event) } }}>
             <header onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={stopDrag} onPointerCancel={stopDrag}><div><span className="planner-dialog__eyebrow">Задачник</span><h2 id="planner-editor-title">{current.deleted_at ? 'У кошику' : current.read_only ? 'Подія Google' : current.id ? 'Редагування' : form.kind === 'event' ? 'Нова подія' : 'Нова задача'}</h2></div><button type="button" className="planner-dialog__close" aria-label="Закрити" disabled={busy} onClick={onClose}>×</button></header>
             <div className="planner-dialog__body">
+            {draftRestored && <div className="draft-inline-notice" style={{ marginBottom: '8px' }}><span>Відновлено незбережену чернетку</span><button type="button" className="draft-clear-link" onClick={() => { clearDraft(plannerDraftKey(current)); setDraftRestored(false); setForm(prev => ({ ...prev, title: current.title || '', description: current.description || '', location: current.location || '', color: current.color ?? null })) }}>Скинути</button></div>}
             {error && <p className="planner-error" role="alert">{error} {error.includes('вже змінилася') && <button type="button" onClick={() => run(async () => { const fresh = await api.get(`/tasks/${current.id}`); setForm({ ...form, ...fresh }); setReminderOverride(savedReminderOverride(fresh)); setReminderDirty(false); return fresh })}>Завантажити актуальну</button>}</p>}
             {current.sync_error && <p className="planner-error" role="status">{current.sync_error}</p>}
             {relations?.parent && <p className="planner-relation">Підготовка до: <strong>{relations.parent.title}</strong>{relations.parent.deleted_at || relations.parent.status === 'cancelled' ? ' · подію видалено або скасовано' : ''}</p>}
@@ -243,6 +320,50 @@ export default function PlannerEditor({ item, anchor, onClose, onChanged }) {
                     <div className="planner-quick-detail-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z" /><circle cx="12" cy="10" r="2" /></svg><input className="planner-location" aria-label="Місцезнаходження" placeholder="Додайте місцезнаходження" maxLength={1000} value={form.location || ''} onChange={event => change('location', event.target.value)} /></div>
                 </>}
                 <div className="planner-quick-detail-row"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="M4 6h16M4 11h16M4 16h11" /></svg><PlannerDescriptionEditor value={form.description} onChange={value => change('description', value)} disabled={!!readOnly || busy} /></div>
+                <div className="planner-quick-detail-row planner-color-row">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <circle cx="13.5" cy="6.5" r="1" fill="currentColor" />
+                        <circle cx="17.5" cy="10.5" r="1" fill="currentColor" />
+                        <circle cx="8.5" cy="7.5" r="1" fill="currentColor" />
+                        <circle cx="6.5" cy="12.5" r="1" fill="currentColor" />
+                        <path d="M12 2a10 10 0 0 0 0 20 1.8 1.8 0 0 0 1.8-1.8c0-.5-.2-.9-.5-1.2a1.7 1.7 0 0 1 1.2-2.9h2A5.5 5.5 0 0 0 22 10.6C22 5.8 17.5 2 12 2Z" />
+                    </svg>
+                    <div className="planner-detail-content">
+                        <div className="planner-editor-colors" role="group" aria-label="Колір запису">
+                            <button
+                                type="button"
+                                className={`planner-editor-swatch planner-editor-swatch--default ${!form.color ? 'is-selected' : ''}`}
+                                aria-label="Колір за замовчуванням"
+                                aria-pressed={!form.color}
+                                title="Колір за замовчуванням"
+                                disabled={!!readOnly || busy}
+                                onClick={() => change('color', null)}
+                            >
+                                {!form.color ? '✓' : ''}
+                            </button>
+                            {PLANNER_COLORS.map(([name, hex]) => {
+                                const selected = (form.color || '').toLowerCase() === hex.toLowerCase()
+                                // Визначаємо контрастний колір галочки для світлих і темних кружечків
+                                const brightness = (parseInt(hex.slice(1, 3), 16) * 299 + parseInt(hex.slice(3, 5), 16) * 587 + parseInt(hex.slice(5, 7), 16) * 114) / 1000
+                                return (
+                                    <button
+                                        key={hex}
+                                        type="button"
+                                        className={`planner-editor-swatch ${selected ? 'is-selected' : ''}`}
+                                        aria-label={name}
+                                        aria-pressed={selected}
+                                        title={name}
+                                        style={{ backgroundColor: hex, color: brightness >= 150 ? '#0f172a' : '#ffffff' }}
+                                        disabled={!!readOnly || busy}
+                                        onClick={() => change('color', hex)}
+                                    >
+                                        {selected ? '✓' : ''}
+                                    </button>
+                                )
+                            })}
+                        </div>
+                    </div>
+                </div>
             </fieldset>
             <div className="planner-attachments">
                 {!!(attachments.length || pendingFiles.length) && <small className="planner-local-files-note">Файли зберігаються на цьому комп’ютері</small>}

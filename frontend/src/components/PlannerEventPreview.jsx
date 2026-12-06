@@ -19,7 +19,18 @@ function formatSchedule(item) {
     return `${startDay} · ${item.time}${item.end_time ? ` – ${item.end_time}` : ''}`
 }
 
-export default function PlannerEventPreview({ item, anchor, color, busy, onEdit, onDelete, onMore, onClose }) {
+export default function PlannerEventPreview({
+    item,
+    anchor,
+    color,
+    busy,
+    onEdit,
+    onDelete,
+    onMore,
+    onToggleDone,
+    onMoveTomorrow,
+    onClose,
+}) {
     const previewRef = useRef(null)
     const [position, setPosition] = useState({ left: anchor.right + 12, top: anchor.top })
 
@@ -77,6 +88,30 @@ export default function PlannerEventPreview({ item, anchor, color, busy, onEdit,
                 {!!item.attendees?.length && <div className="planner-preview-guests">{item.attendees.map(guest => <p key={guest.email}>{guest.email}<small>{({ accepted: 'Прийнято', declined: 'Відхилено', tentative: 'Під питанням' })[guest.responseStatus] || 'Очікує відповіді'}</small></p>)}</div>}
                 {item.description && <div className="planner-event-preview__description"><PlannerDescriptionView value={item.description} /></div>}
                 {!!item.attachments?.length && <div className="planner-event-preview__attachments">{item.attachments.map(file => <a key={file.id} href={buildApiUrl(`/tasks/${item.id}/attachments/${file.id}`)}>{file.name}</a>)}</div>}
+                {!item.read_only && !item.deleted_at && (
+                    <div className="planner-event-preview__quick-actions">
+                        {item.kind === 'task' && onToggleDone && (
+                            <button
+                                type="button"
+                                className={`planner-preview-chip ${item.status === 'done' ? 'active' : ''}`}
+                                disabled={busy}
+                                onClick={() => onToggleDone(item)}
+                            >
+                                {item.status === 'done' ? '↩ Повернути в роботу' : '✓ Виконано'}
+                            </button>
+                        )}
+                        {item.date && !item.recurrence?.length && onMoveTomorrow && (
+                            <button
+                                type="button"
+                                className="planner-preview-chip"
+                                disabled={busy}
+                                onClick={() => onMoveTomorrow(item)}
+                            >
+                                → На завтра
+                            </button>
+                        )}
+                    </div>
+                )}
             </div>
         </div>
     </section>

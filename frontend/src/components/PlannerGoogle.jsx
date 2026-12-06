@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 
-export default function PlannerGoogle({ onChanged, onStatus }) {
+export default function PlannerGoogle({ onChanged, onStatus, embedded = false }) {
     const [status, setStatus] = useState(null)
     const [busy, setBusy] = useState('')
     const actionInFlight = useRef(false)
@@ -45,7 +45,7 @@ export default function PlannerGoogle({ onChanged, onStatus }) {
         catch (err) { setError(typeof err.data?.detail === 'string' ? err.data.detail : 'Не вдалося виконати дію Google. Спробуйте ще раз.') }
         finally { actionInFlight.current = false; setBusy('') }
     }
-    return <details className="planner-google"><summary>Google Календар · {connections.length > 1 ? `${connections.length} акаунти` : status?.connection?.email || (status?.configured ? 'Не підключено' : 'Потрібне налаштування')}</summary>
+    return <details className="planner-google" open={embedded || undefined}><summary>Google Календар · {connections.length > 1 ? `${connections.length} акаунти` : status?.connection?.email || (status?.configured ? 'Не підключено' : 'Потрібне налаштування')}</summary>
         {!status?.configured && <><p>Для першого підключення потрібен OAuth-клієнт типу Desktop у Google Cloud. Інструкція: docs/google-calendar-setup.md.</p><p>Файл конфігурації: <code>{status?.config_path}</code></p><button className="btn btn-secondary" onClick={() => load().catch(() => setError('Не вдалося перевірити конфігурацію'))}>Перевірити налаштування</button></>}
         {(error || status?.oauth_error) && <p className="planner-error" role="alert">{error || status.oauth_error}</p>}
         {status?.oauth_notice && <p role="status">{status.oauth_notice}.{status.connection ? ' Поточне підключення Google збережено.' : ''}</p>}

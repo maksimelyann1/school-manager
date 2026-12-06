@@ -166,7 +166,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Менеджер Телеграм Груп",
     description="Веб-додаток для керування навчальним процесом (Pyrogram)",
-    version="2.19.0",
+    version="2.20.0",
     lifespan=lifespan
 )
 
@@ -286,7 +286,7 @@ else:
     @app.get("/")
     def root():
         return {
-            "message": "Менеджер Телеграм Груп API v2.19 (Pyrogram)",
+            "message": "Менеджер Телеграм Груп API v2.20 (Pyrogram)",
             "docs": "/docs",
             "warning": "Фронтенд не знайдено (немає папки dist)"
         }

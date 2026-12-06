@@ -11,7 +11,12 @@ import { useApi } from '../hooks/useApi'
 import { useClipboardFiles } from '../hooks/useClipboardFiles'
 import { useDragDropFiles } from '../hooks/useDragDropFiles'
 import { getSearchVariations } from '../utils/search'
+import { clearDraft, readDraft, writeDraft } from '../utils/draftStorage'
 import { getFileName, getFileType, isServerFile, stickerKey, toServerFile } from '../utils/fileInputs'
+
+const AUTO_CREATE_DRAFT_KEY = 'auto_message_create'
+const autoEditDraftKey = (id) => `auto_message_edit_${id}`
+const followupDraftKey = (key) => `auto_message_followup_${key}`
 
 const DAYS = [
     { value: 'daily', label: 'щоденно' },
@@ -119,9 +124,16 @@ function AutoMessages() {
     const savingRef = useRef(false)
     const [groupSearchQuery, setGroupSearchQuery] = useState('')
     const [isGroupPickerOpen, setIsGroupPickerOpen] = useState(false)
+    // Фільтри для списку автоповідомлень
+    const [listSearchQuery, setListSearchQuery] = useState('')
+    const [listDayFilter, setListDayFilter] = useState('all')
+    const [listStatusFilter, setListStatusFilter] = useState('all')
+    // Індикатор відновленої чернетки створення
+    const [hasCreateDraft, setHasCreateDraft] = useState(() => Boolean(readDraft(AUTO_CREATE_DRAFT_KEY)))
+    const [createDraftRestored, setCreateDraftRestored] = useState(false)
 
     const [formData, setFormData] = useState({
-        group_id: '',
+        group_ids: [],
         message: '',
         send_time: '18:00',
         send_day: 'mon',
@@ -176,15 +188,23 @@ function AutoMessages() {
     const fetchFollowupSettings = async () => {
         try {
             const data = await apiClient.get('/parents-report/settings', { toast: false })
-            setFollowupSettings(data)
+            // Відновлюємо незбережені чернетки шаблонів після звіту, якщо вони є
+            const restored = { ...data }
+            for (const card of FOLLOWUP_TEMPLATE_CARDS) {
+                const saved = readDraft(followupDraftKey(card.key))
+                if (typeof saved === 'string' && saved.trim() && saved !== (data[card.key] || '')) {
+                    restored[card.key] = saved
+                }
+            }
+            setFollowupSettings(restored)
         } catch (error) {
             console.error('Follow-up settings loading error:', error)
         }
     }
 
-    const resetForm = () => {
+    const resetForm = (discardDraft = true) => {
         setFormData({
-            group_id: '',
+            group_ids: [],
             message: '',
             send_time: '18:00',
             send_day: 'mon',
@@ -195,13 +215,55 @@ function AutoMessages() {
         setIsDragging(false)
         setGroupSearchQuery('')
         setIsGroupPickerOpen(false)
+        setCreateDraftRestored(false)
+        if (discardDraft) {
+            clearDraft(AUTO_CREATE_DRAFT_KEY)
+            setHasCreateDraft(false)
+        }
         if (fileInputRef.current) {
             fileInputRef.current.value = ''
         }
     }
 
+    // Автозбереження чернетки форми нового автоповідомлення
+    useEffect(() => {
+        if (!showForm) return undefined
+        const timer = setTimeout(() => {
+            if (formData.message.trim() || (formData.group_ids && formData.group_ids.length > 0)) {
+                writeDraft(AUTO_CREATE_DRAFT_KEY, {
+                    group_ids: formData.group_ids || [],
+                    message: formData.message,
+                    send_time: formData.send_time,
+                    send_day: formData.send_day,
+                    repeat_count: formData.repeat_count,
+                })
+                setHasCreateDraft(true)
+            } else {
+                clearDraft(AUTO_CREATE_DRAFT_KEY)
+                setHasCreateDraft(false)
+            }
+        }, 300)
+        return () => clearTimeout(timer)
+    }, [showForm, formData])
+
+    // Автозбереження інлайн-редагування автоповідомлення
+    useEffect(() => {
+        if (!editingId || !editDraft) return undefined
+        const timer = setTimeout(() => {
+            writeDraft(autoEditDraftKey(editingId), editDraft)
+        }, 300)
+        return () => clearTimeout(timer)
+    }, [editingId, editDraft])
+
     const updateFollowupSetting = (key, value) => {
         setFollowupSettings(prev => ({ ...(prev || {}), [key]: value }))
+        if (FOLLOWUP_TEMPLATE_CARDS.some(card => card.key === key)) {
+            if (String(value || '').trim()) {
+                writeDraft(followupDraftKey(key), String(value))
+            } else {
+                clearDraft(followupDraftKey(key))
+            }
+        }
     }
 
     const saveFollowupSettings = async () => {
@@ -218,6 +280,7 @@ function AutoMessages() {
             }
             const data = await apiClient.put('/parents-report/settings', payload, { toast: false })
             setFollowupSettings(data)
+            FOLLOWUP_TEMPLATE_CARDS.forEach(card => clearDraft(followupDraftKey(card.key)))
             setAlert({ type: 'success', text: 'Налаштування відпрацювання збережено' })
         } catch (error) {
             setAlert({ type: 'error', text: error.message || 'Помилка збереження налаштувань' })
@@ -264,10 +327,46 @@ function AutoMessages() {
     const toggleForm = () => {
         if (savingRef.current) return
         const next = !showForm
-        setShowForm(next)
-        if (!next) {
-            resetForm()
+        if (next) {
+            const saved = readDraft(AUTO_CREATE_DRAFT_KEY)
+            if (saved && (saved.message?.trim() || (saved.group_ids && saved.group_ids.length > 0))) {
+                setFormData({
+                    group_ids: Array.isArray(saved.group_ids) ? saved.group_ids.map(String) : [],
+                    message: saved.message || '',
+                    send_time: saved.send_time || '18:00',
+                    send_day: saved.send_day || 'mon',
+                    repeat_count: saved.repeat_count ?? 1,
+                })
+                setCreateDraftRestored(true)
+            } else {
+                setCreateDraftRestored(false)
+            }
+            setShowForm(true)
+        } else {
+            // При згортанні зберігаємо чернетку, щоб не втратити текст випадково
+            setShowForm(false)
         }
+    }
+
+    // Дублювання існуючої розсилки у форму створення (користувач лише обирає потрібну групу/групи)
+    const duplicateAutoMessage = (msg) => {
+        const existingFiles = (msg.files || [])
+            .filter(file => file.exists !== false)
+            .map(file => toServerFile(file, 'auto'))
+        setFormData({
+            group_ids: [],
+            message: msg.message || '',
+            send_time: msg.send_time || '18:00',
+            send_day: msg.send_day || 'mon',
+            repeat_count: msg.repeat_count ?? 1,
+        })
+        setFormFiles(existingFiles)
+        setSelectedStickers(Array.isArray(msg.stickers) ? msg.stickers : [])
+        setCreateDraftRestored(false)
+        setShowForm(true)
+        setIsGroupPickerOpen(true)
+        window.scrollTo({ top: 0, behavior: 'smooth' })
+        setAlert({ type: 'info', text: 'Розсилку скопійовано у форму — виберіть групу або кілька груп і натисніть «Зберегти»' })
     }
 
     const appendFormFiles = (filesToAdd) => {
@@ -390,8 +489,9 @@ function AutoMessages() {
 
     const createAutoMessage = async () => {
         if (savingRef.current) return
-        if (!formData.group_id) {
-            setAlert({ type: 'error', text: 'Виберіть групу!' })
+        const targetGroupIds = (formData.group_ids || []).map(id => parseInt(id, 10)).filter(id => id > 0)
+        if (targetGroupIds.length === 0) {
+            setAlert({ type: 'error', text: 'Виберіть хоча б одну групу!' })
             return
         }
         if (!formData.message.trim() && formFiles.length === 0 && selectedStickers.length === 0) {
@@ -415,7 +515,6 @@ function AutoMessages() {
                     size: file.size || 0
                 }))
 
-            payload.append('group_id', String(parseInt(formData.group_id)))
             payload.append('message', formData.message.trim())
             payload.append('send_time', formData.send_time)
             payload.append('send_day', formData.send_day)
@@ -436,13 +535,20 @@ function AutoMessages() {
             }))))
             localFiles.forEach(file => payload.append('files', file))
 
-            await apiClient.form('/auto-messages/', payload, 'POST', { toast: false })
+            if (targetGroupIds.length === 1) {
+                payload.append('group_id', String(targetGroupIds[0]))
+                await apiClient.form('/auto-messages/', payload, 'POST', { toast: false })
                 setAlert({ type: 'success', text: 'Автоповідомлення створено!' })
-                setShowForm(false)
-                resetForm()
-                fetchData()
+            } else {
+                payload.append('group_ids', JSON.stringify(targetGroupIds))
+                const res = await apiClient.form('/auto-messages/bulk', payload, 'POST', { toast: false })
+                setAlert({ type: 'success', text: res.message || `Створено автоповідомлень: ${targetGroupIds.length}` })
+            }
+            setShowForm(false)
+            resetForm(true)
+            fetchData()
         } catch (error) {
-            setAlert({ type: 'error', text: 'Помилка підключення' })
+            setAlert({ type: 'error', text: error.message || 'Помилка підключення' })
         } finally {
             savingRef.current = false
             setIsSaving(false)
@@ -472,16 +578,27 @@ function AutoMessages() {
     }
 
     const startEditAutoMessage = (msg) => {
+        const savedDraft = readDraft(autoEditDraftKey(msg.id))
         setEditingId(msg.id)
-        setEditDraft({
-            message: msg.message || '',
-            send_day: msg.send_day || 'mon',
-            send_time: msg.send_time || '18:00',
-            repeat_count: msg.repeat_count ?? 1
-        })
+        if (savedDraft && typeof savedDraft.message === 'string') {
+            setEditDraft({
+                message: savedDraft.message,
+                send_day: savedDraft.send_day || msg.send_day || 'mon',
+                send_time: savedDraft.send_time || msg.send_time || '18:00',
+                repeat_count: savedDraft.repeat_count ?? msg.repeat_count ?? 1,
+            })
+        } else {
+            setEditDraft({
+                message: msg.message || '',
+                send_day: msg.send_day || 'mon',
+                send_time: msg.send_time || '18:00',
+                repeat_count: msg.repeat_count ?? 1
+            })
+        }
     }
 
     const cancelEditAutoMessage = () => {
+        if (editingId) clearDraft(autoEditDraftKey(editingId))
         setEditingId(null)
         setEditDraft(null)
     }
@@ -495,6 +612,7 @@ function AutoMessages() {
                 send_time: editDraft.send_time,
                 repeat_count: Number(editDraft.repeat_count ?? 1)
             }, { toast: false })
+            clearDraft(autoEditDraftKey(id))
             setEditingId(null)
             setEditDraft(null)
             await fetchData()
@@ -513,7 +631,8 @@ function AutoMessages() {
         return DAYS.find(day => day.value === value || day.label === value)?.label || value
     }
 
-    const selectedGroup = groups.find(group => String(group.id) === String(formData.group_id))
+    const selectedGroupIdSet = new Set((formData.group_ids || []).map(String))
+    const selectedGroupsList = groups.filter(group => selectedGroupIdSet.has(String(group.id)))
     const groupSearchTerms = getSearchVariations(groupSearchQuery)
     const filteredPickerGroups = groups.filter(group => {
         const query = groupSearchQuery.trim()
@@ -547,17 +666,60 @@ function AutoMessages() {
             : [])
     ]
 
-    const selectPickerGroup = (group) => {
-        setFormData(prev => ({ ...prev, group_id: String(group.id) }))
-        setGroupSearchQuery('')
-        setIsGroupPickerOpen(false)
+    const togglePickerGroup = (group) => {
+        const gid = String(group.id)
+        setFormData(prev => {
+            const current = (prev.group_ids || []).map(String)
+            const exists = current.includes(gid)
+            return {
+                ...prev,
+                group_ids: exists ? current.filter(id => id !== gid) : [...current, gid]
+            }
+        })
     }
 
-    const clearPickerGroup = () => {
-        setFormData(prev => ({ ...prev, group_id: '' }))
-        setGroupSearchQuery('')
-        setIsGroupPickerOpen(true)
+    const selectCategoryPickerGroups = (sectionGroups) => {
+        const sectionIds = sectionGroups.map(g => String(g.id))
+        setFormData(prev => {
+            const current = new Set((prev.group_ids || []).map(String))
+            const allSelected = sectionIds.every(id => current.has(id))
+            if (allSelected) {
+                sectionIds.forEach(id => current.delete(id))
+            } else {
+                sectionIds.forEach(id => current.add(id))
+            }
+            return { ...prev, group_ids: Array.from(current) }
+        })
     }
+
+    const removeSelectedPickerGroup = (groupId) => {
+        const gid = String(groupId)
+        setFormData(prev => ({
+            ...prev,
+            group_ids: (prev.group_ids || []).filter(id => String(id) !== gid)
+        }))
+    }
+
+    const clearAllPickerGroups = () => {
+        setFormData(prev => ({ ...prev, group_ids: [] }))
+        setGroupSearchQuery('')
+    }
+
+    // Фільтрований список автоповідомлень за пошуком, днем тижня і статусом
+    const filteredAutoMessages = autoMessages.filter(msg => {
+        if (listStatusFilter === 'active' && !msg.is_active) return false
+        if (listStatusFilter === 'paused' && msg.is_active) return false
+        if (listDayFilter !== 'all') {
+            const normalizedDay = DAYS.find(d => d.value === msg.send_day || d.label === msg.send_day)?.value || msg.send_day
+            if (normalizedDay !== listDayFilter) return false
+        }
+        const q = listSearchQuery.trim()
+        if (!q) return true
+        const vars = getSearchVariations(q)
+        const haystack = `${getGroupName(msg.group_id)} ${msg.message || ''}`.toLowerCase()
+        return vars.some(term => haystack.includes(term))
+    })
+    const hasActiveListFilters = Boolean(listSearchQuery.trim() || listDayFilter !== 'all' || listStatusFilter !== 'all')
 
     const renderFollowupSettingsCard = () => {
         if (!followupSettings) return null
@@ -725,22 +887,49 @@ function AutoMessages() {
 
             <div style={{ marginBottom: '24px' }}>
                 <button className="btn btn-primary" onClick={toggleForm} disabled={isSaving}>
-                    {showForm ? '× Закрити' : '+ Додати автоповідомлення'}
+                    {showForm
+                        ? '× Згорнути форму'
+                        : hasCreateDraft
+                            ? '+ Додати автоповідомлення (є чернетка)'
+                            : '+ Додати автоповідомлення'}
                 </button>
             </div>
 
             {showForm && (
                 <div className="card">
-                    <h3 className="card-title" style={{ marginBottom: '20px' }}>Нове автоповідомлення</h3>
+                    <div className="card-header" style={{ marginBottom: '16px', paddingBottom: '12px', borderBottom: '1px solid var(--border)' }}>
+                        <h3 className="card-title" style={{ margin: 0 }}>Нове автоповідомлення</h3>
+                        {createDraftRestored && (
+                            <div className="draft-inline-notice">
+                                <span>Відновлено чернетку</span>
+                                <button type="button" className="draft-clear-link" onClick={() => resetForm(true)}>
+                                    Очистити
+                                </button>
+                            </div>
+                        )}
+                    </div>
 
                     <div className="form-group">
-                        <label className="form-label">Група</label>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                            <label className="form-label" style={{ marginBottom: 0 }}>
+                                Групи {selectedGroupsList.length > 0 ? `(вибрано: ${selectedGroupsList.length})` : '(можна обрати кілька)'}
+                            </label>
+                            {selectedGroupsList.length > 0 && (
+                                <button type="button" className="draft-clear-link" onClick={clearAllPickerGroups}>
+                                    Очистити вибір
+                                </button>
+                            )}
+                        </div>
                         <div className="group-picker" ref={groupPickerRef}>
-                            {selectedGroup && (
-                                <div className="group-picker-selected">
-                                    <span>{selectedGroup.name}</span>
-                                    {selectedGroup.category_name && <small>{selectedGroup.category_name}</small>}
-                                    <button type="button" onClick={clearPickerGroup} aria-label="Очистити вибір">×</button>
+                            {selectedGroupsList.length > 0 && (
+                                <div className="auto-selected-groups-chips">
+                                    {selectedGroupsList.map(group => (
+                                        <div key={group.id} className="group-picker-selected auto-group-chip">
+                                            <span>{group.name}</span>
+                                            {group.category_name && <small>{group.category_name}</small>}
+                                            <button type="button" onClick={() => removeSelectedPickerGroup(group.id)} aria-label={`Прибрати ${group.name}`}>×</button>
+                                        </div>
+                                    ))}
                                 </div>
                             )}
                             <div className={`group-picker-control ${isGroupPickerOpen ? 'open' : ''}`} ref={groupPickerControlRef}>
@@ -748,7 +937,7 @@ function AutoMessages() {
                                     type="text"
                                     className="group-picker-input"
                                     value={groupSearchQuery}
-                                    placeholder={selectedGroup ? 'Знайти іншу групу...' : 'Пошук групи...'}
+                                    placeholder={selectedGroupsList.length > 0 ? 'Додати ще групу...' : 'Пошук групи (можна обрати кілька)...'}
                                     onChange={(event) => {
                                         setGroupSearchQuery(event.target.value)
                                         setIsGroupPickerOpen(true)
@@ -776,24 +965,39 @@ function AutoMessages() {
                                     {filteredPickerGroups.length === 0 ? (
                                         <div className="group-picker-empty">Групи не знайдено</div>
                                     ) : (
-                                        pickerGroupsByCategory.map(section => (
+                                        pickerGroupsByCategory.map(section => {
+                                            const allSectionSelected = section.groups.every(g => selectedGroupIdSet.has(String(g.id)))
+                                            return (
                                             <div className="group-picker-section" key={section.label}>
-                                                <div className="group-picker-section-title">{section.label}</div>
-                                                {section.groups.map(group => (
+                                                <div className="group-picker-section-title auto-picker-section-head">
+                                                    <span>{section.label}</span>
+                                                    <button
+                                                        type="button"
+                                                        className="auto-picker-select-all"
+                                                        onClick={() => selectCategoryPickerGroups(section.groups)}
+                                                    >
+                                                        {allSectionSelected ? 'Зняти всі' : `Обрати всі (${section.groups.length})`}
+                                                    </button>
+                                                </div>
+                                                {section.groups.map(group => {
+                                                    const isSelected = selectedGroupIdSet.has(String(group.id))
+                                                    return (
                                                     <button
                                                         type="button"
                                                         key={group.id}
-                                                        className={`group-picker-option ${String(group.id) === String(formData.group_id) ? 'selected' : ''}`}
-                                                        onClick={() => selectPickerGroup(group)}
+                                                        className={`group-picker-option ${isSelected ? 'selected' : ''}`}
+                                                        onClick={() => togglePickerGroup(group)}
                                                     >
-                                                        <span>{group.name}</span>
+                                                        <span>{isSelected ? '✓ ' : ''}{group.name}</span>
                                                         <small>
                                                             {[group.lesson_day, group.lesson_time].filter(Boolean).join(' · ') || 'Telegram група'}
                                                         </small>
                                                     </button>
-                                                ))}
+                                                    )
+                                                })}
                                             </div>
-                                        ))
+                                            )
+                                        })
                                     )}
                             </FloatingPanel>
                         </div>
@@ -872,19 +1076,97 @@ function AutoMessages() {
                         </div>
                     </div>
 
-                    <button
-                        className="btn btn-success"
-                        onClick={createAutoMessage}
-                        disabled={isSaving}
-                        aria-busy={isSaving}
-                    >
-                        {isSaving ? 'Зберігаю...' : 'Зберегти'}
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <button
+                            className="btn btn-success"
+                            onClick={createAutoMessage}
+                            disabled={isSaving}
+                            aria-busy={isSaving}
+                        >
+                            {isSaving
+                                ? 'Зберігаю...'
+                                : selectedGroupsList.length > 1
+                                    ? `Зберегти для ${selectedGroupsList.length} груп`
+                                    : 'Зберегти'}
+                        </button>
+                        <button
+                            type="button"
+                            className="btn btn-secondary"
+                            onClick={() => {
+                                resetForm(true)
+                                setShowForm(false)
+                            }}
+                            disabled={isSaving}
+                        >
+                            Скасувати
+                        </button>
+                    </div>
                 </div>
             )}
 
             <div className="card">
-                <h3 className="card-title" style={{ marginBottom: '20px' }}>Список автоповідомлень</h3>
+                <div className="auto-list-header">
+                    <h3 className="card-title" style={{ margin: 0 }}>
+                        Список автоповідомлень
+                        {autoMessages.length > 0 && (
+                            <span className="auto-list-count">
+                                {hasActiveListFilters
+                                    ? ` (${filteredAutoMessages.length} з ${autoMessages.length})`
+                                    : ` (${autoMessages.length})`}
+                            </span>
+                        )}
+                    </h3>
+                </div>
+
+                {autoMessages.length > 0 && (
+                    <div className="auto-list-filters">
+                        <input
+                            type="text"
+                            className="form-input auto-filter-search"
+                            placeholder="Пошук за групою або текстом…"
+                            value={listSearchQuery}
+                            onChange={(event) => setListSearchQuery(event.target.value)}
+                        />
+                        <div className="auto-filter-day">
+                            <AppSelect
+                                value={listDayFilter}
+                                options={[{ value: 'all', label: 'Усі дні' }, ...DAYS]}
+                                onChange={setListDayFilter}
+                                ariaLabel="Фільтр за днем тижня"
+                            />
+                        </div>
+                        <div className="auto-status-tabs" role="group" aria-label="Фільтр за статусом">
+                            {[
+                                { id: 'all', label: 'Усі' },
+                                { id: 'active', label: 'Активні' },
+                                { id: 'paused', label: 'На паузі' },
+                            ].map(tab => (
+                                <button
+                                    key={tab.id}
+                                    type="button"
+                                    className={`auto-status-tab ${listStatusFilter === tab.id ? 'active' : ''}`}
+                                    onClick={() => setListStatusFilter(tab.id)}
+                                >
+                                    {tab.label}
+                                </button>
+                            ))}
+                        </div>
+                        {hasActiveListFilters && (
+                            <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => {
+                                    setListSearchQuery('')
+                                    setListDayFilter('all')
+                                    setListStatusFilter('all')
+                                }}
+                            >
+                                Скинути
+                            </button>
+                        )}
+                    </div>
+                )}
+
                 {focusedMessage && !loading && !autoMessages.some(msg => String(msg.id) === focusedMessage) && <p role="status">
                     Повідомлення зі сповіщення вже видалено або завершило свою роботу.
                 </p>}
@@ -894,6 +1176,10 @@ function AutoMessages() {
                 ) : autoMessages.length === 0 ? (
                     <div className="empty-state">
                         <p>Автоповідомлень немає. Створіть перше!</p>
+                    </div>
+                ) : filteredAutoMessages.length === 0 ? (
+                    <div className="empty-state">
+                        <p>За вибраними фільтрами автоповідомлень не знайдено.</p>
                     </div>
                 ) : (
                     <div className="table-container">
@@ -911,7 +1197,7 @@ function AutoMessages() {
                                 </tr>
                             </thead>
                             <tbody>
-                                {autoMessages.map(msg => {
+                                {filteredAutoMessages.map(msg => {
                                     const isEditing = editingId === msg.id
                                     const isFollowup = msg.source === 'parent_report_absent_followup' || msg.source === 'parent_report_followup'
                                     const followupType = msg.metadata?.type || (msg.source === 'parent_report_absent_followup' ? 'absent_followup' : '')
@@ -1038,6 +1324,13 @@ function AutoMessages() {
                                                             title="Редагувати"
                                                         >
                                                             ✎
+                                                        </button>
+                                                        <button
+                                                            className="btn btn-secondary btn-sm"
+                                                            onClick={() => duplicateAutoMessage(msg)}
+                                                            title="Дублювати на іншу групу"
+                                                        >
+                                                            ⧉
                                                         </button>
                                                         <button
                                                             className="btn btn-secondary btn-sm"

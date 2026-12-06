@@ -4,22 +4,25 @@ import os
 import platform
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 from datetime import datetime
 from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from app_paths import get_runtime_data_dir
+import database
 from database import db_path, SessionLocal
-from file_storage import cache_status, cleanup_cache
+from file_storage import cache_status, cleanup_cache, remove_file_quiet
 from logger import log_event
 from models import AppLog, AutoMessage, AutoMessageFile, BotSettings, Category, Group, ParentReportLesson, ParentReportRun, Template, TemplateFile
 from platform_autostart import autostart_status, read_autostart_value, write_autostart_value
@@ -1124,51 +1127,356 @@ def launch_update():
 # РЕЗЕРВНЕ КОПІЮВАННЯ / ВІДНОВЛЕННЯ
 # ==========================================
 
+BACKUP_ATTACHMENT_DIRS = ("template_files", "auto_message_files", "planner_files")
+BACKUP_FORMAT_VERSION = "school-manager-backup-v2"
+SQLITE_HEADER_PREFIX = b"SQLite format 3\x00"
+
+
+def _sqlite_atomic_copy(source_db_path: str, target_db_path: str):
+    """Створює цілісну копію SQLite-бази через sqlite3.backup (безпечно у WAL-режимі)."""
+    src = sqlite3.connect(source_db_path)
+    dst = sqlite3.connect(target_db_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+def _count_sqlite_tables(sqlite_file_path: str) -> dict:
+    """Повертає кількість записів у ключових таблицях файлу SQLite."""
+    conn = sqlite3.connect(sqlite_file_path)
+    try:
+        cur = conn.cursor()
+        tables = {row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+        def safe_count(table_name: str) -> int:
+            if table_name not in tables:
+                return 0
+            return int(cur.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0] or 0)
+
+        return {
+            "groups": safe_count("groups"),
+            "categories": safe_count("categories"),
+            "templates": safe_count("templates"),
+            "auto_messages": safe_count("auto_messages"),
+            "lessons": safe_count("parent_report_lessons"),
+            "report_runs": safe_count("parent_report_runs"),
+            "planner_items": safe_count("planner_items"),
+        }
+    finally:
+        conn.close()
+
+
+def _collect_attachment_stats(runtime_dir: str) -> tuple[int, int]:
+    """Рахує кількість і загальний розмір файлів у папках вкладень."""
+    file_count = 0
+    total_bytes = 0
+    for dirname in BACKUP_ATTACHMENT_DIRS:
+        folder = os.path.join(runtime_dir, dirname)
+        if not os.path.isdir(folder):
+            continue
+        for root, _dirs, files in os.walk(folder):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    total_bytes += os.path.getsize(fpath)
+                    file_count += 1
+                except OSError:
+                    pass
+    return file_count, total_bytes
+
+
+def _build_full_backup_zip(target_zip_path: str, source_db_path: str, runtime_dir: str) -> dict:
+    """Формує повний .zip архів із консистентною БД, manifest.json та файлами вкладень."""
+    tmp_db_fd, tmp_db_path = tempfile.mkstemp(prefix="sm_backup_", suffix=".db")
+    os.close(tmp_db_fd)
+    try:
+        _sqlite_atomic_copy(source_db_path, tmp_db_path)
+        counts = _count_sqlite_tables(tmp_db_path)
+        included_dirs = []
+        attached_files = 0
+
+        with zipfile.ZipFile(target_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(tmp_db_path, arcname="school_manager.db")
+
+            for dirname in BACKUP_ATTACHMENT_DIRS:
+                folder = os.path.join(runtime_dir, dirname)
+                if not os.path.isdir(folder):
+                    continue
+                dir_added = False
+                for root, _dirs, files in os.walk(folder):
+                    for fname in files:
+                        abs_path = os.path.join(root, fname)
+                        rel_path = os.path.relpath(abs_path, runtime_dir).replace("\\", "/")
+                        zf.write(abs_path, arcname=f"files/{rel_path}")
+                        attached_files += 1
+                        dir_added = True
+                if dir_added:
+                    included_dirs.append(dirname)
+
+            manifest = {
+                "format": BACKUP_FORMAT_VERSION,
+                "app_version": APP_VERSION,
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "counts": counts,
+                "attached_files": attached_files,
+                "included_dirs": included_dirs,
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+
+        return manifest
+    finally:
+        remove_file_quiet(tmp_db_path)
+
+
+def _validate_sqlite_backup_file(sqlite_file_path: str) -> dict:
+    """Перевіряє цілісність і структуру SQLite-файлу резервної копії."""
+    if not os.path.isfile(sqlite_file_path) or os.path.getsize(sqlite_file_path) < 100:
+        raise HTTPException(status_code=400, detail="Файл бази даних порожній або пошкоджений")
+    with open(sqlite_file_path, "rb") as fh:
+        header = fh.read(16)
+    if header != SQLITE_HEADER_PREFIX:
+        raise HTTPException(status_code=400, detail="Файл не є коректною базою даних SQLite")
+
+    conn = sqlite3.connect(sqlite_file_path)
+    try:
+        cur = conn.cursor()
+        integrity = cur.execute("PRAGMA integrity_check").fetchone()
+        if not integrity or str(integrity[0]).lower() != "ok":
+            raise HTTPException(status_code=400, detail="База даних у резервній копії пошкоджена (integrity_check)")
+        tables = {row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if not {"groups", "bot_settings"}.intersection(tables):
+            raise HTTPException(status_code=400, detail="Цей файл не схожий на резервну копію School Manager")
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=f"Не вдалося перевірити базу даних: {error}") from error
+    finally:
+        conn.close()
+
+    return _count_sqlite_tables(sqlite_file_path)
+
+
+def _extract_and_validate_backup(raw_bytes: bytes, filename: str, extract_dir: str) -> dict:
+    """Розпаковує (якщо .zip) і суворо перевіряє завантажений файл резервної копії."""
+    lower_name = (filename or "").lower()
+    if not (lower_name.endswith(".zip") or lower_name.endswith(".db")):
+        raise HTTPException(status_code=400, detail="Оберіть файл резервної копії з розширенням .zip або .db")
+
+    extracted_db_path = os.path.join(extract_dir, "school_manager.db")
+    extracted_files_root = os.path.join(extract_dir, "files")
+    manifest = {}
+    attached_files = 0
+    backup_format = "db"
+
+    if lower_name.endswith(".zip"):
+        backup_format = "zip"
+        zip_path = os.path.join(extract_dir, "upload.zip")
+        with open(zip_path, "wb") as fh:
+            fh.write(raw_bytes)
+        if not zipfile.is_zipfile(zip_path):
+            raise HTTPException(status_code=400, detail="Файл не є коректним ZIP-архівом")
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = zf.namelist()
+            if "school_manager.db" not in names:
+                raise HTTPException(status_code=400, detail="У ZIP-архіві відсутній файл school_manager.db")
+
+            if "manifest.json" in names:
+                try:
+                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                    if not isinstance(manifest, dict):
+                        manifest = {}
+                except Exception:
+                    manifest = {}
+
+            with zf.open("school_manager.db") as src, open(extracted_db_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+            # Безпечно розпаковуємо лише дозволені папки вкладень (захист від Zip Slip)
+            abs_files_root = os.path.abspath(extracted_files_root)
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                member_name = member.filename.replace("\\", "/")
+                if not member_name.startswith("files/"):
+                    continue
+                rel_part = member_name[len("files/"):]
+                top_dir = rel_part.split("/", 1)[0]
+                if top_dir not in BACKUP_ATTACHMENT_DIRS:
+                    continue
+                dest_path = os.path.abspath(os.path.join(abs_files_root, rel_part))
+                if os.path.commonpath([abs_files_root, dest_path]) != abs_files_root:
+                    raise HTTPException(status_code=400, detail="Виявлено небезпечний шлях у ZIP-архіві")
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                with zf.open(member) as src, open(dest_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                attached_files += 1
+    else:
+        with open(extracted_db_path, "wb") as fh:
+            fh.write(raw_bytes)
+
+    counts = _validate_sqlite_backup_file(extracted_db_path)
+    return {
+        "format": backup_format,
+        "db_path": extracted_db_path,
+        "files_root": extracted_files_root if attached_files > 0 else None,
+        "attached_files": attached_files,
+        "counts": counts,
+        "app_version": manifest.get("app_version") or None,
+        "created_at": manifest.get("created_at") or None,
+    }
+
+
+@router.get("/backup/summary")
+def get_backup_summary():
+    """Повертає зведення поточних даних, які увійдуть у резервну копію."""
+    current_db = database.db_path
+    runtime_dir = get_runtime_data_dir()
+    if not os.path.exists(current_db):
+        raise HTTPException(status_code=404, detail="Базу даних не знайдено")
+
+    counts = _count_sqlite_tables(current_db)
+    attached_files, attached_bytes = _collect_attachment_stats(runtime_dir)
+    db_bytes = os.path.getsize(current_db)
+    total_mb = round((db_bytes + attached_bytes) / (1024 * 1024), 2)
+    return {
+        "ok": True,
+        "app_version": APP_VERSION,
+        "counts": counts,
+        "attached_files": attached_files,
+        "estimated_mb": total_mb,
+    }
+
+
 @router.get("/backup")
-def download_backup():
-    """
-    Завантажує резервну копію бази даних (school_manager.db).
-    """
-    if not os.path.exists(db_path):
+def download_backup(
+    background_tasks: BackgroundTasks,
+    format: str = Query("zip"),
+):
+    """Завантажує повну резервну копію (база SQLite + вкладення шаблонів/розсилок у .zip)."""
+    current_db = database.db_path
+    runtime_dir = get_runtime_data_dir()
+    if not os.path.exists(current_db):
         return JSONResponse(status_code=404, content={"error": "Базу даних не знайдено"})
 
-    # Створюємо бекап з датою у назві файлу
     date_str = datetime.now().strftime("%Y-%m-%d_%H-%M")
-    backup_filename = f"school_manager_backup_{date_str}.db"
-
-    # Копіюємо файл у тимчасову папку (щоб не заблокувати оригінал)
     tmp_dir = tempfile.gettempdir()
-    tmp_path = os.path.join(tmp_dir, backup_filename)
-    shutil.copy2(db_path, tmp_path)
+
+    if format.lower() == "db":
+        backup_filename = f"school_manager_backup_{date_str}.db"
+        tmp_path = os.path.join(tmp_dir, backup_filename)
+        _sqlite_atomic_copy(current_db, tmp_path)
+        background_tasks.add_task(remove_file_quiet, tmp_path)
+        return FileResponse(
+            path=tmp_path,
+            filename=backup_filename,
+            media_type="application/octet-stream",
+        )
+
+    backup_filename = f"school_manager_backup_{date_str}.zip"
+    tmp_zip_path = os.path.join(tmp_dir, backup_filename)
+    _build_full_backup_zip(tmp_zip_path, current_db, runtime_dir)
+    background_tasks.add_task(remove_file_quiet, tmp_zip_path)
+    log_event("INFO", "System", f"Сформовано повну резервну копію: {backup_filename}")
 
     return FileResponse(
-        path=tmp_path,
+        path=tmp_zip_path,
         filename=backup_filename,
-        media_type="application/octet-stream"
+        media_type="application/zip",
     )
+
+
+@router.post("/backup/inspect")
+async def inspect_backup_file(file: UploadFile = File(...)):
+    """Перевіряє файл резервної копії (.zip або .db) і повертає її вміст перед відновленням."""
+    content = await file.read()
+    with tempfile.TemporaryDirectory(prefix="sm_inspect_") as tmp_dir:
+        info = _extract_and_validate_backup(content, file.filename or "", tmp_dir)
+        return {
+            "ok": True,
+            "filename": file.filename,
+            "format": info["format"],
+            "app_version": info["app_version"],
+            "created_at": info["created_at"],
+            "counts": info["counts"],
+            "attached_files": info["attached_files"],
+        }
 
 
 @router.post("/restore")
 async def restore_backup(file: UploadFile = File(...)):
-    """
-    Відновлює базу даних з завантаженого файлу .db.
-    Створює автоматичний бекап перед заміною.
-    """
-    if not file.filename.endswith(".db"):
-        return JSONResponse(
-            status_code=400,
-            content={"ok": False, "error": "Файл повинен мати розширення .db"}
-        )
-
-    # Створюємо автобекап поточної БД перед заміною
-    if os.path.exists(db_path):
-        date_str = datetime.now().strftime("%Y-%m-%d_%H-%M")
-        auto_backup_path = db_path.replace(".db", f"_before_restore_{date_str}.db")
-        shutil.copy2(db_path, auto_backup_path)
-
-    # Записуємо новий файл
+    """Безпечно відновлює базу даних та файли вкладень з архіву .zip або файлу .db."""
+    current_db = database.db_path
+    runtime_dir = get_runtime_data_dir()
     content = await file.read()
-    with open(db_path, "wb") as f:
-        f.write(content)
 
-    return {"ok": True, "message": "Базу даних успішно відновлено. Перезапустіть додаток для застосування змін."}
+    with tempfile.TemporaryDirectory(prefix="sm_restore_") as tmp_dir:
+        info = _extract_and_validate_backup(content, file.filename or "", tmp_dir)
+
+        # 1. Створюємо автоматичний страховий бекап поточних даних перед заміною
+        safety_backup_name = None
+        if os.path.exists(current_db):
+            backups_dir = os.path.join(runtime_dir, "backups")
+            os.makedirs(backups_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            safety_backup_name = f"before_restore_{stamp}.zip"
+            safety_backup_path = os.path.join(backups_dir, safety_backup_name)
+            try:
+                _build_full_backup_zip(safety_backup_path, current_db, runtime_dir)
+            except Exception as error:
+                log_event("WARNING", "System", f"Не вдалося створити страховий zip-бекап, копіюємо БД напряму: {error}")
+                safety_backup_name = f"before_restore_{stamp}.db"
+                _sqlite_atomic_copy(current_db, os.path.join(backups_dir, safety_backup_name))
+
+        # 2. Закриваємо поточні з'єднання SQLAlchemy, прибираємо застарілі WAL/SHM та замінюємо БД
+        database.engine.dispose()
+        for suffix in ("-wal", "-shm"):
+            remove_file_quiet(f"{current_db}{suffix}")
+        shutil.copy2(info["db_path"], current_db)
+
+        # 3. Якщо архів містить вкладення — відновлюємо їх у runtime_dir
+        if info["files_root"]:
+            for dirname in BACKUP_ATTACHMENT_DIRS:
+                src_dir = os.path.join(info["files_root"], dirname)
+                if not os.path.isdir(src_dir):
+                    continue
+                dst_dir = os.path.join(runtime_dir, dirname)
+                os.makedirs(dst_dir, exist_ok=True)
+                for root, _dirs, files in os.walk(src_dir):
+                    rel_root = os.path.relpath(root, src_dir)
+                    target_root = dst_dir if rel_root == "." else os.path.join(dst_dir, rel_root)
+                    os.makedirs(target_root, exist_ok=True)
+                    for fname in files:
+                        shutil.copy2(os.path.join(root, fname), os.path.join(target_root, fname))
+
+        # 4. Проганяємо міграції схеми, щоб старіші бекапи автоматично оновилися до поточної версії
+        database.Base.metadata.create_all(bind=database.engine)
+        database.ensure_schema_migrations()
+        from services.planner.schema import ensure_planner_migrations
+        ensure_planner_migrations(database.engine)
+
+        # 5. Перечитуємо автоповідомлення у локальний планувальник
+        try:
+            from routers import auto_messages as auto_messages_router
+            restore_db = database.SessionLocal()
+            try:
+                auto_messages_router.init_scheduler(restore_db)
+            finally:
+                restore_db.close()
+        except Exception as error:
+            log_event("WARNING", "System", f"Після відновлення не вдалося оновити планувальник: {error}")
+
+        log_event(
+            "INFO",
+            "System",
+            f"Резервну копію '{file.filename}' успішно відновлено (страхова копія: {safety_backup_name or '—'})",
+        )
+        return {
+            "ok": True,
+            "message": "Резервну копію успішно відновлено! Усі дані оновлено.",
+            "safety_backup": safety_backup_name,
+            "counts": info["counts"],
+            "attached_files": info["attached_files"],
+        }
