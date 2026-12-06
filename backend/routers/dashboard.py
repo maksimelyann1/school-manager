@@ -96,7 +96,9 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         
     # 4. Інформація про Logika та Звіти
     l_settings = db.query(LogikaSettings).first()
-    logika_connected = bool(l_settings and l_settings.login and l_settings.password and l_settings.access_token)
+    logika_configured = bool(l_settings and l_settings.login and l_settings.password)
+    logika_connected = bool(logika_configured and l_settings.access_token)
+    logika_standby = bool(logika_configured and not l_settings.access_token)
     logika_teacher_name = l_settings.teacher_name if l_settings else None
     logika_login = l_settings.login if l_settings else None
 
@@ -192,6 +194,7 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         "today_scheduled_count": today_count,
         "upcoming_messages": result_upcoming,
         "logika_connected": logika_connected,
+        "logika_standby": logika_standby,
         "logika_teacher_name": logika_teacher_name,
         "logika_login": logika_login,
         "reports_info": reports_info,

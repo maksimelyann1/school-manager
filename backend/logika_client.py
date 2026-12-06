@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import httpx
 from selenium import webdriver
@@ -83,12 +83,17 @@ class LogikaAuthError(Exception):
     pass
 
 
-LOGIKA_RECONNECT_MESSAGE = "Сесія Logika завершилася. Перепідключіть Logika в налаштуваннях School Manager."
+LOGIKA_STANDBY_MESSAGE = "Сесія в браузері • Доступ відновиться автоматично перед автозвітом"
+LOGIKA_RECONNECT_MESSAGE = (
+    "Сесію Logika зараз зайнято іншим входом (наприклад, у браузері). "
+    "Програма автоматично відновить доступ перед автозвітом або натисніть «Відновити зараз» у налаштуваннях."
+)
 
 
 class LogikaSessionExpired(LogikaAuthError):
-    def __init__(self):
+    def __init__(self, reason: str = "missing_token"):
         super().__init__(LOGIKA_RECONNECT_MESSAGE)
+        self.reason = reason
 
 
 class _IncompleteSchedule(ValueError):
@@ -141,40 +146,63 @@ class LogikaClient:
             driver = webdriver.Chrome(options=opts)
             driver.set_page_load_timeout(25)
             driver.get(LOGIKA_BACKOFFICE_URL)
-            time.sleep(2.5)
+
+            # Чекаємо появу форми входу з урахуванням повільного інтернету та скасування.
+            login_input = pass_input = submit_btn = None
+            form_deadline = time.monotonic() + 15.0
+            while time.monotonic() < form_deadline:
+                self._check_cancelled()
+                try:
+                    login_input = driver.find_element(By.ID, "login")
+                    pass_input = driver.find_element(By.ID, "password")
+                    submit_btn = driver.find_element(By.CSS_SELECTOR, "button[type='submit']")
+                    break
+                except Exception:
+                    time.sleep(0.25)
+
+            if not (login_input and pass_input and submit_btn):
+                raise LogikaAuthError("Не вдалося завантажити форму входу Logika")
+
             self._check_cancelled()
-
-            login_input = driver.find_element(By.ID, "login")
-            pass_input = driver.find_element(By.ID, "password")
-            submit_btn = driver.find_element(By.CSS_SELECTOR, "button[type='submit']")
-
             login_input.clear()
             login_input.send_keys(self.login_user)
             pass_input.clear()
             pass_input.send_keys(self.password)
             submit_btn.click()
 
-            time.sleep(3.5)
+            # Чекаємо збереження токенів у localStorage або явну помилку авторизації.
+            token = refresh_tok = xsrf = exp_date = None
+            token_deadline = time.monotonic() + 15.0
+            auth_error_seen_at = None
+            while time.monotonic() < token_deadline:
+                self._check_cancelled()
+                token = driver.execute_script("return localStorage.getItem('LOGIKA_ACCESS_TOKEN');")
+                refresh_tok = driver.execute_script("return localStorage.getItem('LOGIKA_REFRESH_TOKEN');")
+                xsrf = driver.execute_script("return localStorage.getItem('LOGIKA_X-XSRF-TOKEN');")
+                exp_date = driver.execute_script("return localStorage.getItem('LOGIKA_ACCESS_TOKEN_EXPIRATION_DATE');")
+                if token and refresh_tok:
+                    break
+
+                cur_url = driver.current_url or ""
+                if "/login" in cur_url:
+                    try:
+                        body_text = driver.find_element(By.TAG_NAME, "body").text
+                    except Exception:
+                        body_text = ""
+                    lower_text = body_text.lower()
+                    if "bad credentials" in lower_text or "невірний" in lower_text or "неправильний" in lower_text:
+                        raise LogikaAuthError("Невірний логін або пароль")
+                    if "error" in lower_text:
+                        auth_error_seen_at = auth_error_seen_at or time.monotonic()
+                        if time.monotonic() - auth_error_seen_at >= 2.0:
+                            raise LogikaAuthError("Невірний логін або пароль")
+
+                time.sleep(0.25)
+
             self._check_cancelled()
-
-            # Перевіряємо помилки на сторінці
-            cur_url = driver.current_url
-            if "/login" in cur_url:
-                # Можливо неправильний логін чи пароль
-                body_text = driver.find_element(By.TAG_NAME, "body").text
-                if "Bad credentials" in body_text or "Невірний" in body_text or "error" in body_text.lower():
-                    raise LogikaAuthError("Невірний логін або пароль")
-                # Дамо ще секунду
-                time.sleep(2)
-                if "/login" in driver.current_url:
-                    raise LogikaAuthError("Не вдалося авторизуватися в Logika")
-
-            token = driver.execute_script("return localStorage.getItem('LOGIKA_ACCESS_TOKEN');")
-            refresh_tok = driver.execute_script("return localStorage.getItem('LOGIKA_REFRESH_TOKEN');")
-            xsrf = driver.execute_script("return localStorage.getItem('LOGIKA_X-XSRF-TOKEN');")
-            exp_date = driver.execute_script("return localStorage.getItem('LOGIKA_ACCESS_TOKEN_EXPIRATION_DATE');")
-
             if not token:
+                if "/login" in (driver.current_url or ""):
+                    raise LogikaAuthError("Не вдалося авторизуватися в Logika")
                 raise LogikaAuthError("Токен авторизації не знайдено після входу")
 
             self.access_token = token
@@ -195,12 +223,12 @@ class LogikaClient:
                 except Exception:
                     pass
 
-    def _get_http_client(self) -> httpx.Client:
+    def _get_http_client(self, *, include_csrf=False) -> httpx.Client:
         headers = dict(DEFAULT_HEADERS)
         headers["Request-Id"] = str(uuid4())
         if self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
-        if self.xsrf_token:
+        if include_csrf and self.xsrf_token:
             headers["X-XSRF-TOKEN"] = self.xsrf_token
         return httpx.Client(headers=headers, timeout=25.0)
 
@@ -227,27 +255,25 @@ class LogikaClient:
             expiry = expiry.replace(tzinfo=timezone.utc)
         return expiry
 
-    def _expires_soon(self):
+    def _access_expired(self):
         expiry = self.access_expiry()
-        return expiry is not None and expiry <= datetime.now(timezone.utc) + timedelta(seconds=30)
+        return expiry is not None and expiry <= datetime.now(timezone.utc)
 
     def refresh_access_token(self) -> Dict[str, Any]:
         """Продовжує існуючу сесію без запуску входу з паролем."""
         self._check_cancelled()
         if not self.refresh_token:
             raise LogikaSessionExpired()
-        with self._get_http_client() as client:
+        with self._get_http_client(include_csrf=True) as client:
             resp = client.post(f"{LOGIKA_API_URL}/auth/refresh_token",
                                json={"refreshToken": self.refresh_token})
-        if resp.status_code == 401:
-            raise LogikaSessionExpired()
-        if resp.status_code in (400, 403):
+        if resp.status_code in (400, 401, 403):
             try:
                 error = resp.json()
             except ValueError:
                 error = None
             if isinstance(error, dict) and error.get("messageCode") == "invalid_refresh_token":
-                raise LogikaSessionExpired()
+                raise LogikaSessionExpired("invalid_refresh_token")
         resp.raise_for_status()
         try:
             data = resp.json()
@@ -255,7 +281,7 @@ class LogikaClient:
             data = None
         access_token = data.get("accessToken") if isinstance(data, dict) else None
         if isinstance(data, dict) and data.get("isActive") is False:
-            raise LogikaSessionExpired()
+            raise LogikaSessionExpired("inactive")
         refresh_token = data.get("refreshToken") if isinstance(data, dict) else None
         if (not isinstance(access_token, str) or not access_token.strip()
                 or not isinstance(refresh_token, str) or not refresh_token.strip()
@@ -280,7 +306,7 @@ class LogikaClient:
             raise LogikaSessionExpired()
 
         refreshed = False
-        if self._expires_soon():
+        if self._access_expired():
             self.refresh_access_token()
             refreshed = True
         elif not self.xsrf_token:
@@ -292,13 +318,14 @@ class LogikaClient:
                 self.refresh_access_token()
                 refreshed = True
 
-        with self._get_http_client() as client:
+        include_csrf = method.upper() not in {"GET", "HEAD", "OPTIONS"}
+        with self._get_http_client(include_csrf=include_csrf) as client:
             resp = client.request(method, url, **kwargs)
         self._check_cancelled()
         if resp.status_code == 401:
             if not refreshed:
                 self.refresh_access_token()
-                with self._get_http_client() as retry_client:
+                with self._get_http_client(include_csrf=include_csrf) as retry_client:
                     resp = retry_client.request(method, url, **kwargs)
                 self._check_cancelled()
             if resp.status_code == 401:

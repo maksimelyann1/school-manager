@@ -263,6 +263,7 @@ class DashboardStatsResponse(BaseModel):
     today_scheduled_count: int
     upcoming_messages: List[UpcomingMessageResponse]
     logika_connected: bool = False
+    logika_standby: bool = False
     logika_teacher_name: Optional[str] = None
     logika_login: Optional[str] = None
     reports_info: Optional[ReportsDashboardInfo] = None

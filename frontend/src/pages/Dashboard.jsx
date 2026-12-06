@@ -279,6 +279,7 @@ export default function Dashboard() {
                 <IntegrationStatusCard
                     service="logika"
                     connected={stats?.logika_connected}
+                    standby={stats?.logika_standby}
                     name={stats?.logika_teacher_name}
                     onClick={() => openSettingsFocus('logika')}
                 />

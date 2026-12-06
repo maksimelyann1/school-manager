@@ -1625,9 +1625,17 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
     if not (lesson.logika_group_id or lesson.logika_schedule_id or lesson.source_sheet == "Logika Backoffice"):
         return
 
-    from logika_client import LogikaClient, LogikaSessionExpired, absent_student_names, parse_attendance, group_lesson_attendance
+    from logika_client import (
+        LogikaAuthError,
+        LogikaClient,
+        LogikaSessionExpired,
+        absent_student_names,
+        group_lesson_attendance,
+        parse_attendance,
+    )
     from routers.logika import _extract_lesson_code
-    from services.logika_session import LogikaSession
+    from services.logika_session import BACKGROUND_LOGIN_COOLDOWN_SECONDS, LogikaSession, credential_lock
+    from startup_state import startup_state
 
     review_lesson = lesson
     review_schedule = schedule
@@ -1639,60 +1647,90 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
 
     config = db.query(LogikaSettings).first()
     if not config or not config.login or not config.password:
-        fail("Підключіть Logika, щоб перевірити тему завершеного уроку", review=True)
+        raise ReportLogikaReconnectRequired(waiting=is_auto)
     if not lesson.logika_group_id:
         fail("Для уроку немає ID групи Logika. Синхронізуйте розклад у налаштуваннях", review=True)
     if not lesson.course:
         fail("Виберіть курс із бази звітів для цієї групи", review=True)
-    session = LogikaSession(config)
-    client = LogikaClient(access_token=config.access_token, refresh_token=config.refresh_token,
-                          xsrf_token=config.xsrf_token, token_expires_at=config.token_expires_at)
 
-    def invalidate_session():
-        if session.save(db, client, rejected=True):
-            log_event("WARNING", "Logika", "Logika відхилила збережену сесію програми")
+    async def read_logika(method_name, *args):
+        async with credential_lock:
+            # Оновлюємо налаштування на випадок, якщо інша операція вже продовжила сесію.
+            db.refresh(config)
+            session = LogikaSession(config)
+            client = LogikaClient(access_token=config.access_token, refresh_token=config.refresh_token,
+                                  xsrf_token=config.xsrf_token, token_expires_at=config.token_expires_at)
 
-    async def read_logika(method, *args):
-        try:
-            if not session.tokens["access_token"]:
-                raise LogikaSessionExpired()
-            return await session.request(db, client, method, *args)
-        except LogikaSessionExpired:
-            invalidate_session()
+            if config.access_token:
+                try:
+                    result = await session.request(db, client, getattr(client, method_name), *args)
+                except LogikaSessionExpired as error:
+                    if session.save(db, client, rejected=True):
+                        log_event("WARNING", "Logika", f"Logika відхилила збережену сесію програми ({error.reason})")
+                except Exception:
+                    session.save(db, client)
+                    session.note_failure(db)
+                    raise
+                else:
+                    session.save(db, client)
+                    session.note_success(db)
+                    return result
+
+            # Автономний фоновий вхід дозволений лише для автозвіту після уроку і з дотриманням інтервалу очікування.
             if not is_auto or not session.reserve_background_login(db):
                 raise ReportLogikaReconnectRequired(waiting=is_auto) from None
 
-        client.login_user, client.password = session.login, session.password
-        try:
-            await asyncio.to_thread(client.authenticate)
-        except asyncio.CancelledError:
-            client.cancel()
-            raise
-        except Exception:
-            log_event("WARNING", "Logika", "Фоновий вхід не вдався; наступна спроба не раніше ніж за 90 хвилин")
-            raise ReportLogikaReconnectRequired(waiting=True) from None
-        finally:
-            client.login_user = client.password = None
+            client.login_user, client.password = session.login, session.password
+            try:
+                await session.request(db, client, client.authenticate)
+            except asyncio.CancelledError:
+                raise
+            except LogikaAuthError as error:
+                if "Невірний логін або пароль" in str(error):
+                    db.query(LogikaSettings).filter_by(
+                        id=session.id, login=session.login, password=session.password
+                    ).update({"last_error": str(error), "updated_at": datetime.now().isoformat()}, synchronize_session=False)
+                    db.commit()
+                    startup_state.fail("logika", f"Logika: {error}", since_success=session._status_successes)
+                log_event(
+                    "WARNING",
+                    "Logika",
+                    f"Фоновий вхід не вдався ({error}); наступна спроба не раніше ніж за {BACKGROUND_LOGIN_COOLDOWN_SECONDS // 60} хв",
+                )
+                raise ReportLogikaReconnectRequired(waiting=True) from None
+            except Exception:
+                log_event(
+                    "WARNING",
+                    "Logika",
+                    f"Фоновий вхід не вдався; наступна спроба не раніше ніж за {BACKGROUND_LOGIN_COOLDOWN_SECONDS // 60} хв",
+                )
+                raise ReportLogikaReconnectRequired(waiting=True) from None
+            finally:
+                client.login_user = client.password = None
 
-        if not session.save(db, client, recovered=True):
-            raise ReportLogikaReconnectRequired(waiting=True)
-        log_event("INFO", "Logika", "Відновлено доступ до Logika для перевірки автозвіту")
-        try:
-            return await session.request(db, client, method, *args)
-        except LogikaSessionExpired:
-            invalidate_session()
-            raise ReportLogikaReconnectRequired(waiting=True) from None
+            if not client.access_token or not session.save(db, client, recovered=True):
+                raise ReportLogikaReconnectRequired(waiting=True)
+            log_event("INFO", "Logika", "Відновлено доступ до Logika для перевірки автозвіту")
+            try:
+                result = await session.request(db, client, getattr(client, method_name), *args)
+            except LogikaSessionExpired as error:
+                if session.save(db, client, rejected=True):
+                    log_event("WARNING", "Logika", f"Logika відхилила щойно відновлену сесію ({error.reason})")
+                raise ReportLogikaReconnectRequired(waiting=True) from None
+            except Exception:
+                session.save(db, client)
+                session.note_failure(db)
+                raise
+            session.save(db, client)
+            session.note_success(db)
+            return result
 
     try:
-        items = await read_logika(client.get_group_schedule, lesson.logika_group_id)
+        items = await read_logika("get_group_schedule", lesson.logika_group_id)
     except ReportLogikaReconnectRequired:
         raise
     except Exception as error:
-        session.save(db, client)
-        session.note_failure(db)
         fail(f"Не вдалося перевірити завершений урок у Logika: {error}", 502)
-    session.save(db, client)
-    session.note_success(db)
 
     candidates = []
     for item in items:
@@ -1740,23 +1778,18 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
     if is_auto or fetch_absents or check_attendance:
         try:
             records = parse_attendance(
-                await read_logika(client.get_attendance, target["id"]), target["id"],
+                await read_logika("get_attendance", target["id"]), target["id"],
             )
             journal_count = len(records)
             records, excluded_count = group_lesson_attendance(records,
-                await read_logika(client.get_group_students, lesson.logika_group_id),
+                await read_logika("get_group_students", lesson.logika_group_id),
                 lesson.logika_group_id, schedule['lesson_date'])
         except ReportLogikaReconnectRequired:
             raise
         except ValueError as error:
-            session.save(db, client)
             fail(f"Не вдалося перевірити відвідування в Logika: {error}", review=True)
         except Exception as error:
-            session.save(db, client)
-            session.note_failure(db)
             fail(f"Не вдалося перевірити відвідування в Logika: {error}", 502)
-        session.save(db, client)
-        session.note_success(db)
         log_event("INFO", "Logika", f"Заняття #{target['id']} за {schedule['lesson_date']:%d.%m.%Y}: "
                   f"записів у журналі {journal_count}, учнів для звіту {len(records)}, "
                   f"виключено відрахованих, переведених та інших неактивних учнів {excluded_count}; "

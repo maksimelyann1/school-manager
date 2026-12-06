@@ -17,12 +17,26 @@ from models import (
     ParentReportGroupMap,
     ParentReportLesson,
 )
-from logika_client import LOGIKA_RECONNECT_MESSAGE, LogikaAuthError, LogikaClient, LogikaSessionExpired
-from services.logika_session import LogikaSession
+from logika_client import (
+    LOGIKA_RECONNECT_MESSAGE,
+    LOGIKA_STANDBY_MESSAGE,
+    LogikaAuthError,
+    LogikaClient,
+    LogikaSessionExpired,
+)
+from services.logika_session import (
+    BACKGROUND_LOGIN_COOLDOWN_SECONDS,
+    LogikaSession,
+    credential_lock,
+    find_active_or_imminent_lesson,
+)
 from startup_state import startup_state
 
 router = APIRouter(prefix="/logika", tags=["Logika Backoffice"])
 _sync_lock = asyncio.Lock()
+_SESSION_CHECK_SECONDS = 30
+_SESSION_RETRY_SECONDS = 60
+_LEGACY_SESSION_PROBE_SECONDS = 5 * 60
 
 UKR_DAYS = {0: "Пн", 1: "Вт", 2: "Ср", 3: "Чт", 4: "Пт", 5: "Сб", 6: "Нд"}
 
@@ -79,57 +93,68 @@ def get_authenticated_client(settings: LogikaSettings) -> LogikaClient:
     )
 
 
-def _reject_session(db, session, client):
+def _reject_session(db, session, client, error=None):
     if session.save(db, client, rejected=True):
-        log_event("WARNING", "Logika", LOGIKA_RECONNECT_MESSAGE)
+        reason = getattr(error, "reason", None)
+        detail = f" ({reason})" if reason else ""
+        log_event("WARNING", "Logika", f"Logika відхилила збережену сесію{detail}. {LOGIKA_RECONNECT_MESSAGE}")
     return HTTPException(status_code=401, detail=LOGIKA_RECONNECT_MESSAGE)
 
 
-async def maintain_session():
-    if _sync_lock.locked():
-        return
-    async with _sync_lock:
+async def maintain_session() -> float:
+    async with credential_lock:
         with SessionLocal() as db:
             settings = db.query(LogikaSettings).first()
             if not settings or not all((settings.login, settings.password, settings.access_token, settings.refresh_token)):
-                return
+                return _SESSION_CHECK_SECONDS
             client = get_authenticated_client(settings)
             expiry = client.access_expiry()
-            renewal_due = expiry is not None and expiry <= datetime.now(timezone.utc) + timedelta(minutes=10)
-            if expiry and not renewal_due and client.xsrf_token:
-                return
+            seconds_to_expiry = (expiry - datetime.now(timezone.utc)).total_seconds() if expiry else None
+            renewal_due = seconds_to_expiry is not None and seconds_to_expiry <= 0
+            if seconds_to_expiry is not None and not renewal_due and client.xsrf_token:
+                return min(_SESSION_CHECK_SECONDS, seconds_to_expiry)
             session = LogikaSession(settings)
             try:
                 if renewal_due:
                     await session.request(db, client, client.refresh_access_token)
                 else:
-                    # Older sessions can lack an expiry. A small read lets the API tell us when to refresh.
+                    # A small read covers legacy sessions and restores a missing CSRF token.
                     await session.request(db, client, client.get_schedule, size=1, teacher_id=settings.teacher_id)
-            except LogikaSessionExpired:
-                _reject_session(db, session, client)
+            except LogikaSessionExpired as error:
+                _reject_session(db, session, client, error)
+                return _SESSION_CHECK_SECONDS
             except Exception as error:
                 session.save(db, client)
                 session.note_failure(db)
-                log_event("WARNING", "Logika", f"Не вдалося продовжити сесію ({type(error).__name__})")
+                detail = (f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError)
+                          else type(error).__name__)
+                log_event("WARNING", "Logika", f"Не вдалося продовжити сесію ({detail})")
+                return _SESSION_RETRY_SECONDS
             else:
-                session.save(db, client)
+                if session.save(db, client) and renewal_due:
+                    log_event("INFO", "Logika", "Сесію продовжено без повторного входу")
                 session.note_success(db)
+                return _SESSION_CHECK_SECONDS if client.access_expiry() else _LEGACY_SESSION_PROBE_SECONDS
 
 
 async def maintain_session_periodically():
     while True:
-        await asyncio.sleep(5 * 60)
         try:
-            await maintain_session()
+            delay = await maintain_session()
         except Exception as error:
             log_event("WARNING", "Logika", f"Перевірку сесії буде повторено ({type(error).__name__})")
+            delay = _SESSION_RETRY_SECONDS
+        await asyncio.sleep(delay)
 
 
 @router.get("/settings")
 def get_settings(db: Session = Depends(get_db)):
     settings = get_or_create_logika_settings(db)
+    is_configured = bool(settings.login and settings.password)
+    has_active_token = bool(settings.access_token)
+    standby_mode = bool(is_configured and not has_active_token)
     return {
-        "is_configured": bool(settings.login and settings.password),
+        "is_configured": is_configured,
         "login": settings.login or "",
         "teacher_name": settings.teacher_name or "",
         "teacher_id": settings.teacher_id,
@@ -138,24 +163,47 @@ def get_settings(db: Session = Depends(get_db)):
         "last_sync_at": settings.last_sync_at,
         "last_sync_count": settings.last_sync_count,
         "last_error": settings.last_error,
-        "has_active_token": bool(settings.access_token),
-        "reconnect_required": bool(settings.login and settings.password and not settings.access_token),
+        "has_active_token": has_active_token,
+        "reconnect_required": standby_mode,
+        "standby_mode": standby_mode,
+        "background_login_cooldown_minutes": BACKGROUND_LOGIN_COOLDOWN_SECONDS // 60,
     }
 
 
 @router.post("/login")
 async def login_logika(payload: LoginRequest, db: Session = Depends(get_db)):
-    async with _sync_lock:
-        return await asyncio.to_thread(_login_logika, payload, db)
+    async with _sync_lock, credential_lock:
+        return await _finish_explicit_login(_login_logika, payload, db)
 
 
-def _login_logika(payload: LoginRequest, db: Session):
-    login_str = payload.login.strip()
-    password_str = payload.password.strip()
-    if not login_str or not password_str:
-        raise HTTPException(status_code=400, detail="Введіть логін та пароль")
+@router.post("/reconnect")
+async def reconnect_logika(db: Session = Depends(get_db)):
+    """Відновлює підключення за збереженими обліковими даними в один клік без повторного введення пароля."""
+    async with _sync_lock, credential_lock:
+        return await _finish_explicit_login(_reconnect_logika, db)
 
-    settings = get_or_create_logika_settings(db)
+
+async def _finish_explicit_login(func, *args):
+    worker = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Тримаємо обидва блокування, доки запущений явний вхід завершує роботу з сервером.
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not worker.cancelled():
+            worker.exception()
+        raise
+
+
+def _complete_explicit_auth(settings: LogikaSettings, login_str: str, password_str: str, db: Session):
+    """Виконує явну авторизацію через LogikaClient та зберігає токени в базі."""
+    same_login = bool(settings.login and settings.login.casefold() == login_str.casefold())
     client = LogikaClient(login=login_str, password=password_str)
 
     try:
@@ -165,24 +213,25 @@ def _login_logika(payload: LoginRequest, db: Session):
         db.commit()
         raise HTTPException(status_code=401, detail=str(err))
     except Exception as err:
-        settings.last_error = str(err)
+        detail = "Не вдалося завершити вхід у Logika. Спробуйте ще раз."
+        settings.last_error = detail
         db.commit()
-        log_event("ERROR", "Logika", f"Помилка входу: {err}")
-        raise HTTPException(status_code=500, detail=f"Помилка підключення до Logika: {err}")
+        log_event("ERROR", "Logika", f"Помилка входу ({type(err).__name__})")
+        raise HTTPException(status_code=500, detail=detail) from None
 
-    # Отримуємо ім'я викладача з розкладу
-    teacher_name = None
-    teacher_id = None
+    # Якщо поточний розклад порожній, для того самого логіна зберігаємо відоме ім'я й ID викладача.
+    teacher_name = settings.teacher_name if same_login else None
+    teacher_id = settings.teacher_id if same_login else None
     try:
         sched = client.get_schedule(page=0, size=5)
-        if sched and len(sched) > 0:
-            t_info = sched[0].get("teacher") or {}
-            teacher_name = t_info.get("value")
-            teacher_id = t_info.get("key")
+        if sched:
+            teacher = sched[0].get("teacher") or {}
+            teacher_name = teacher.get("value") or teacher_name
+            teacher_id = teacher.get("key") or teacher_id
     except LogikaSessionExpired as error:
         raise HTTPException(status_code=401, detail=str(error)) from None
-    except Exception as e:
-        log_event("WARNING", "Logika", f"Не вдалося отримати ім'я викладача: {e}")
+    except Exception as error:
+        log_event("WARNING", "Logika", f"Не вдалося уточнити викладача ({type(error).__name__})")
 
     settings.login = login_str
     settings.password = password_str
@@ -190,10 +239,8 @@ def _login_logika(payload: LoginRequest, db: Session):
     settings.refresh_token = client.refresh_token
     settings.xsrf_token = client.xsrf_token
     settings.token_expires_at = client.token_expires_at
-    if teacher_name:
-        settings.teacher_name = teacher_name
-    if teacher_id:
-        settings.teacher_id = teacher_id
+    settings.teacher_name = teacher_name
+    settings.teacher_id = teacher_id
     settings.last_error = None
     settings.updated_at = datetime.now().isoformat()
     db.commit()
@@ -207,6 +254,102 @@ def _login_logika(payload: LoginRequest, db: Session):
         "teacher_name": settings.teacher_name or login_str,
         "teacher_id": settings.teacher_id,
     }
+
+
+def _login_logika(payload: LoginRequest, db: Session):
+    login_str = payload.login.strip()
+    password_str = payload.password.strip()
+    if not login_str or not password_str:
+        raise HTTPException(status_code=400, detail="Введіть логін та пароль")
+
+    settings = get_or_create_logika_settings(db)
+    # Якщо цей самий акаунт із тим самим паролем уже має активну сесію — не робимо зайвий вхід.
+    if (settings.login and settings.login.casefold() == login_str.casefold()
+            and settings.password == password_str and settings.access_token):
+        return {
+            "success": True,
+            "message": "Цей акаунт Logika вже підключено",
+            "teacher_name": settings.teacher_name or login_str,
+            "teacher_id": settings.teacher_id,
+        }
+    return _complete_explicit_auth(settings, login_str, password_str, db)
+
+
+def _reconnect_logika(db: Session):
+    settings = get_or_create_logika_settings(db)
+    if not settings.login or not settings.password:
+        raise HTTPException(status_code=400, detail="Акаунт Logika не налаштований")
+    if settings.access_token:
+        return {
+            "success": True,
+            "message": "Logika вже підключено",
+            "teacher_name": settings.teacher_name or settings.login,
+            "teacher_id": settings.teacher_id,
+        }
+    return _complete_explicit_auth(settings, settings.login.strip(), settings.password.strip(), db)
+
+
+async def try_startup_recovery(db: Session) -> bool:
+    """Автономно відновлює сесію Logika при старті, лише якщо зараз не триває і не починається урок."""
+    active_lesson = find_active_or_imminent_lesson(db)
+    if active_lesson is not None:
+        startup_state.set(
+            "logika",
+            "skipped",
+            "Автономне очікування: зараз триває урок, доступ відновиться після заняття",
+        )
+        log_event(
+            "INFO",
+            "Logika",
+            f"Старт: відкладено авто-відновлення сесії, щоб не переривати урок «{active_lesson.group_name}» у браузері",
+        )
+        return False
+
+    async with _sync_lock, credential_lock:
+        settings = db.query(LogikaSettings).first()
+        if not settings or not settings.login or not settings.password:
+            return False
+        db.refresh(settings)
+        if settings.access_token:
+            return True
+
+        session = LogikaSession(settings)
+        if not session.reserve_background_login(db):
+            startup_state.set("logika", "skipped", LOGIKA_STANDBY_MESSAGE, since_success=session._status_successes)
+            log_event("INFO", "Logika", "Старт: авто-відновлення сесії відкладено через захисний інтервал")
+            return False
+
+        startup_state.set("logika", "running", "Відновлюємо підключення до Logika…")
+        client = LogikaClient(login=session.login, password=session.password)
+        try:
+            await session.request(db, client, client.authenticate)
+        except asyncio.CancelledError:
+            raise
+        except LogikaAuthError as error:
+            db.query(LogikaSettings).filter_by(
+                id=session.id, login=session.login, password=session.password
+            ).update({"last_error": str(error), "updated_at": datetime.now().isoformat()}, synchronize_session=False)
+            db.commit()
+            startup_state.fail("logika", f"Logika: {error}", since_success=session._status_successes)
+            log_event("WARNING", "Logika", f"Авто-відновлення при старті не вдалося: {error}")
+            return False
+        except Exception as error:
+            session.note_failure(db)
+            log_event(
+                "WARNING",
+                "Logika",
+                f"Авто-відновлення при старті не вдалося ({type(error).__name__}); "
+                f"наступна спроба не раніше ніж за {BACKGROUND_LOGIN_COOLDOWN_SECONDS // 60} хв",
+            )
+            return False
+        finally:
+            client.login_user = client.password = None
+
+        if not client.access_token or not session.save(db, client, recovered=True):
+            return False
+        session.note_success(db, "Logika підключено")
+        log_event("INFO", "Logika", "Відновлено підключення до Logika під час запуску програми")
+        return True
 
 
 @router.post("/update-settings")
@@ -223,8 +366,8 @@ def update_settings(payload: UpdateSettingsRequest, db: Session = Depends(get_db
 
 @router.post("/disconnect")
 async def disconnect_logika(db: Session = Depends(get_db)):
-    async with _sync_lock:
-        return await asyncio.to_thread(_disconnect_logika, db)
+    async with _sync_lock, credential_lock:
+        return _disconnect_logika(db)
 
 
 def _disconnect_logika(db: Session):
@@ -238,6 +381,7 @@ def _disconnect_logika(db: Session):
     settings.teacher_name = None
     settings.teacher_id = None
     settings.last_error = None
+    settings.last_background_login_at = None
     settings.updated_at = datetime.now().isoformat()
     db.commit()
     startup_state.set("logika", "skipped", "Logika не підключена")
@@ -247,7 +391,7 @@ def _disconnect_logika(db: Session):
 
 @router.post("/sync-schedule")
 async def sync_schedule(db: Session = Depends(get_db)):
-    async with _sync_lock:
+    async with _sync_lock, credential_lock:
         return await _sync_schedule(db)
 
 
@@ -255,6 +399,7 @@ async def _sync_schedule(db: Session):
     from routers.parents_report import KYIV_TZ, _parse_iso_datetime
 
     settings = get_or_create_logika_settings(db)
+    db.refresh(settings)
     client = get_authenticated_client(settings)
     session = LogikaSession(settings)
 
@@ -439,9 +584,9 @@ async def _sync_schedule(db: Session):
         db.rollback()
         session.save(db, client)
         raise
-    except LogikaSessionExpired:
+    except LogikaSessionExpired as error:
         db.rollback()
-        raise _reject_session(db, session, client) from None
+        raise _reject_session(db, session, client, error) from None
     except Exception as e:
         db.rollback()
         session.save(db, client)
@@ -457,7 +602,7 @@ async def _sync_schedule(db: Session):
 
 @router.post("/fetch-absents/{lesson_id}")
 async def fetch_absents_for_lesson(lesson_id: int, db: Session = Depends(get_db)):
-    async with _sync_lock:
+    async with _sync_lock, credential_lock:
         return await _fetch_absents_for_lesson(lesson_id, db)
 
 
@@ -469,6 +614,7 @@ async def _fetch_absents_for_lesson(lesson_id: int, db: Session):
         raise HTTPException(status_code=400, detail="Урок не прив'язаний до розкладу Logika")
 
     settings = get_or_create_logika_settings(db)
+    db.refresh(settings)
     client = get_authenticated_client(settings)
     session = LogikaSession(settings)
 
@@ -493,9 +639,9 @@ async def _fetch_absents_for_lesson(lesson_id: int, db: Session):
             "absents": absents,
             "absents_text": absents_str,
         }
-    except LogikaSessionExpired:
+    except LogikaSessionExpired as error:
         db.rollback()
-        raise _reject_session(db, session, client) from None
+        raise _reject_session(db, session, client, error) from None
     except Exception as e:
         db.rollback()
         session.save(db, client)

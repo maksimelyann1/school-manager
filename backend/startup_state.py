@@ -18,8 +18,11 @@ class StartupState:
             }
             self._successes = {key: 0 for key in self._steps}
 
-    def set(self, key, state, message):
+    def set(self, key, state, message, *, since_success=None):
         with self._lock:
+            # Не перекриваємо новіший успішний стан застарілою фоновою подією.
+            if since_success is not None and self._successes.get(key, 0) != since_success:
+                return self._successes.get(key, 0)
             self._steps[key] = {"state": state, "message": message}
             if state == "done":
                 self._successes[key] = self._successes.get(key, 0) + 1

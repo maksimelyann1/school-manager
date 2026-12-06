@@ -22,6 +22,11 @@
     --status-background: rgba(14, 165, 233, 0.1);
 }
 
+.integration-status-standby {
+    --status-color: var(--warning, #f59e0b);
+    --status-background: rgba(245, 158, 11, 0.12);
+}
+
 .integration-status-error {
     --status-color: var(--danger);
     --status-background: rgba(239, 68, 68, 0.1);

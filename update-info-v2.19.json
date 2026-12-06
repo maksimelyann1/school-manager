@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.19",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.19/SchoolManager_Setup.exe",
+  "changelog": "• Стабілізовано сесію Logika у треї: токен доступу продовжується безпосередньо після спливу без передчасних скидань, тимчасові збої мережі не очищають збережену сесію, а таймер продовження більше не блокується іншими задачами.\n• Додано автономний режим роботи з одним акаунтом: під час уроку в браузері програма не викидає викладача, а при запуску поза уроком і перед автозвітом після уроку самостійно відновлює доступ (із захисним інтервалом 45 хв).\n• Оновлено статус Logika на головній панелі («Автономний режим») і додано кнопку «Відновити зараз» у налаштуваннях без повторного введення пароля.",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.19/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.19/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}

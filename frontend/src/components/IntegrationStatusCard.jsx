@@ -1,21 +1,26 @@
 import { useStartupStatus } from './StartupStatusContext'
 import './IntegrationStatusCard.css'
 
-export default function IntegrationStatusCard({ service, connected, name, onClick }) {
+export default function IntegrationStatusCard({ service, connected, standby = false, name, onClick }) {
     const { progress, unavailable } = useStartupStatus()
     const step = progress?.steps?.[service]
     const label = service === 'telegram' ? 'Telegram' : 'Logika'
     const busy = !unavailable && (!step || ['pending', 'running'].includes(step.state))
     const failed = unavailable || step?.state === 'error'
-    const state = busy ? 'loading' : failed || !connected ? 'error' : 'success'
+    // Акаунт збережено, але активний сеанс зараз у браузері — це штатний автономний режим.
+    const isStandby = !busy && !failed && !connected && Boolean(standby)
+    const state = busy ? 'loading' : failed ? 'error' : connected ? 'success' : isStandby ? 'standby' : 'error'
     const title = unavailable ? 'Стан недоступний'
         : busy ? !step || step.state === 'pending' ? 'Перевірка…'
-            : step.message.startsWith('Підключаємо') ? 'Підключення…' : 'Синхронізація…'
+            : step.message.startsWith('Підключаємо') ? 'Підключення…'
+            : step.message.startsWith('Відновлюємо') ? 'Відновлення…' : 'Синхронізація…'
         : failed ? 'Не вдалося оновити'
-        : connected ? 'Підключено' : 'Відключено'
+        : connected ? 'Підключено'
+        : isStandby ? 'Автономний режим' : 'Відключено'
     const detail = unavailable ? 'Не вдалося перевірити стан. Повторюємо…'
         : busy ? step?.message || 'Перевіряємо стан запуску…'
         : failed ? 'Збережені дані доступні. Деталі в журналі.'
+        : isStandby ? (step?.state === 'skipped' && step.message ? step.message : 'Відновиться автоматично перед автозвітом')
         : step?.state === 'skipped' ? step.message
         : name || (connected ? '' : 'Перевірте підключення в налаштуваннях')
 

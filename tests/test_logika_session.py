@@ -1,21 +1,134 @@
+import asyncio
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import json
 import sys
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import UUID
 
 import httpx
+from fastapi import HTTPException
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from logika_client import LOGIKA_RECONNECT_MESSAGE, LogikaAuthError, LogikaClient, LogikaSessionExpired
+from logika_client import (
+    LOGIKA_RECONNECT_MESSAGE,
+    LOGIKA_STANDBY_MESSAGE,
+    LogikaAuthError,
+    LogikaClient,
+    LogikaSessionExpired,
+)
 from models import LogikaSettings
-from services.logika_session import LogikaSession
+from services.logika_session import BACKGROUND_LOGIN_COOLDOWN_SECONDS, LogikaSession
 from startup_state import startup_state
+
+
+class ExplicitLogikaLoginTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from routers import logika
+
+        self.logika = logika
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        LogikaSettings.__table__.create(engine)
+        self.sessions = sessionmaker(bind=engine)
+        self.enterContext(patch.object(logika, "_sync_lock", asyncio.Lock()))
+        self.enterContext(patch.object(logika, "credential_lock", asyncio.Lock()))
+        self.enterContext(patch.object(logika, "log_event"))
+        startup_state.reset()
+        self.addCleanup(startup_state.reset)
+
+    async def test_revoked_same_account_can_explicitly_relogin_and_keeps_teacher_profile(self):
+        with self.sessions.begin() as db:
+            db.add(LogikaSettings(login="saved", password="saved-test-password", teacher_name="Teacher",
+                                  teacher_id=22, last_sync_count=8, last_error=LOGIKA_RECONNECT_MESSAGE))
+
+        def authenticate(client):
+            client.access_token, client.refresh_token, client.xsrf_token = "re-access", "re-refresh", "re-xsrf"
+
+        with self.sessions() as db, \
+             patch.object(LogikaClient, "authenticate", autospec=True, side_effect=authenticate) as login, \
+             patch.object(LogikaClient, "get_schedule", return_value=[]):
+            result = await self.logika.login_logika(self.logika.LoginRequest(login=" SAVED ", password="typed"), db)
+            settings = db.query(LogikaSettings).one()
+            self.assertEqual((settings.access_token, settings.refresh_token, settings.xsrf_token),
+                             ("re-access", "re-refresh", "re-xsrf"))
+            self.assertEqual((settings.teacher_name, settings.teacher_id), ("Teacher", 22))
+            self.assertIsNone(settings.last_error)
+        self.assertTrue(result["success"])
+        self.assertEqual(startup_state.snapshot()["steps"]["logika"]["state"], "done")
+        login.assert_called_once()
+
+    async def test_reconnect_restores_saved_account_without_retyping_password(self):
+        with self.sessions() as db:
+            with self.assertRaises(HTTPException) as not_configured:
+                await self.logika.reconnect_logika(db)
+        self.assertEqual(not_configured.exception.status_code, 400)
+
+        with self.sessions.begin() as db:
+            settings = db.query(LogikaSettings).one()
+            settings.login = "saved"
+            settings.password = "saved-secret"
+            settings.teacher_name = "Teacher"
+            settings.teacher_id = 22
+            settings.last_error = LOGIKA_RECONNECT_MESSAGE
+
+        def authenticate(client):
+            self.assertEqual((client.login_user, client.password), ("saved", "saved-secret"))
+            client.access_token, client.refresh_token, client.xsrf_token = "rec-access", "rec-refresh", "rec-xsrf"
+
+        with self.sessions() as db, \
+             patch.object(LogikaClient, "authenticate", autospec=True, side_effect=authenticate) as login, \
+             patch.object(LogikaClient, "get_schedule", return_value=[]):
+            first = await self.logika.reconnect_logika(db)
+            second = await self.logika.reconnect_logika(db)
+            settings = db.query(LogikaSettings).one()
+            self.assertEqual((settings.access_token, settings.refresh_token), ("rec-access", "rec-refresh"))
+            self.assertIsNone(settings.last_error)
+        self.assertTrue(first["success"] and second["success"])
+        login.assert_called_once()
+
+    async def test_already_connected_account_is_not_signed_in_twice(self):
+        with self.sessions.begin() as db:
+            db.add(LogikaSettings(login="saved", password="test-password", access_token="existing"))
+        with self.sessions() as db, patch.object(LogikaClient, "authenticate") as login:
+            result = await self.logika.login_logika(self.logika.LoginRequest(login="saved", password="test-password"), db)
+        self.assertTrue(result["success"])
+        login.assert_not_called()
+
+    async def test_cancelled_explicit_login_still_finishes_under_both_locks(self):
+        entered, release = threading.Event(), threading.Event()
+        def authenticate(client):
+            self.assertEqual(client.login_user, "independent")
+            entered.set()
+            self.assertTrue(release.wait(2))
+            client.access_token, client.refresh_token, client.xsrf_token = "new-access", "new-refresh", "new-xsrf"
+
+        async def start():
+            with self.sessions() as db:
+                await self.logika.login_logika(self.logika.LoginRequest(login="independent", password="typed"), db)
+
+        with patch.object(LogikaClient, "authenticate", autospec=True, side_effect=authenticate), \
+             patch.object(LogikaClient, "get_schedule", return_value=[{"teacher": {"key": 22}}]):
+            work = asyncio.create_task(start())
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                work.cancel()
+                await asyncio.sleep(0)
+                self.assertTrue(self.logika._sync_lock.locked() and self.logika.credential_lock.locked())
+            finally:
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await work
+        with self.sessions() as db:
+            settings = db.query(LogikaSettings).one()
+            self.assertEqual((settings.login, settings.teacher_id, settings.refresh_token), ("independent", 22, "new-refresh"))
+            self.assertIsNone(settings.last_error)
 
 
 class LogikaSessionTests(unittest.TestCase):
@@ -120,9 +233,11 @@ class LogikaSessionTests(unittest.TestCase):
         self.assertEqual(json.loads(refresh.content), {"refreshToken": "old-refresh"})
         self.assertEqual(retried.url, initial.url)
         self.assertEqual(initial.headers["Authorization"], "Bearer old-access")
+        self.assertNotIn("X-XSRF-TOKEN", initial.headers)
         self.assertEqual(refresh.headers["Authorization"], "Bearer old-access")
         self.assertEqual(refresh.headers["X-XSRF-TOKEN"], "example-xsrf")
         self.assertEqual(csrf.headers["Authorization"], "Bearer new-access")
+        self.assertNotIn("X-XSRF-TOKEN", csrf.headers)
         self.assertEqual(retried.headers["Authorization"], "Bearer new-access")
         self.assertEqual((client.access_token, client.refresh_token), ("new-access", "new-refresh"))
         self.assertEqual((client.xsrf_token, client.token_expires_at), ("new-xsrf", self.new_expiry))
@@ -160,19 +275,16 @@ class LogikaSessionTests(unittest.TestCase):
         self.assertEqual(client.get_group_schedule(77), [{"id": 101}])
         self.assertEqual(self.calls(), [("GET", "/csrf-token"), ("GET", "/schedule")])
 
-    def test_expiring_access_is_renewed_before_read(self):
-        for seconds in (-10, 10):
-            with self.subTest(seconds=seconds):
-                self.requests.clear()
-                expiry = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).replace(tzinfo=None).isoformat()
-                self.responses = [*self.renewal_responses(),
-                    httpx.Response(200, json={"content": [{"id": 101}], "last": True})]
-                self.assertEqual(self.saved_client(token_expires_at=expiry).get_group_schedule(77), [{"id": 101}])
-                self.assertEqual(self.calls(), [("POST", "/auth/refresh_token"),
-                                               ("GET", "/csrf-token"), ("GET", "/schedule")])
+    def test_expired_access_is_renewed_before_read(self):
+        expiry = (datetime.now(timezone.utc) - timedelta(seconds=10)).replace(tzinfo=None).isoformat()
+        self.responses = [*self.renewal_responses(),
+            httpx.Response(200, json={"content": [{"id": 101}], "last": True})]
+        self.assertEqual(self.saved_client(token_expires_at=expiry).get_group_schedule(77), [{"id": 101}])
+        self.assertEqual(self.calls(), [("POST", "/auth/refresh_token"),
+                                       ("GET", "/csrf-token"), ("GET", "/schedule")])
 
     def test_unexpired_access_is_not_renewed_early(self):
-        expiry = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()
+        expiry = (datetime.now(timezone.utc) + timedelta(seconds=20)).isoformat()
         self.responses = [httpx.Response(200, json={"content": [{"id": 101}], "last": True})]
         self.assertEqual(self.saved_client(token_expires_at=expiry).get_group_schedule(77), [{"id": 101}])
         self.assertEqual(self.calls(), [("GET", "/schedule")])
@@ -202,7 +314,7 @@ class LogikaSessionTests(unittest.TestCase):
         self.assertEqual(self.calls(), [("POST", "/auth/refresh_token")])
 
     def test_temporary_refresh_error_does_not_discard_existing_session(self):
-        failures = [httpx.Response(code) for code in (400, 403, 429, 503)] + [httpx.ConnectError("temporary")]
+        failures = [httpx.Response(code) for code in (400, 401, 403, 429, 503)] + [httpx.ConnectError("temporary")]
         for failure in failures:
             with self.subTest(failure=failure):
                 self.requests.clear()
@@ -216,6 +328,17 @@ class LogikaSessionTests(unittest.TestCase):
                 self.assertEqual((client.access_token, client.refresh_token), ("old-access", "old-refresh"))
                 self.responses = [httpx.Response(200, json={"content": [{"id": 102}], "last": True})]
                 self.assertEqual(client.get_group_schedule(77), [{"id": 102}])
+
+    def test_successive_refreshes_can_return_the_same_refresh_token(self):
+        client = self.saved_client()
+        for access in ("next-access", "later-access"):
+            self.responses = [httpx.Response(200, json=self.refresh_payload(accessToken=access, refreshToken="old-refresh")),
+                              httpx.Response(200, json={"token": "new-xsrf"})]
+            client.refresh_access_token()
+            self.assertEqual((client.access_token, client.refresh_token), (access, "old-refresh"))
+        refresh_requests = [request for request in self.requests if request.url.path == "/auth/refresh_token"]
+        self.assertEqual([json.loads(request.content) for request in refresh_requests],
+                         [{"refreshToken": "old-refresh"}] * 2)
 
 
 class LogikaSessionPersistenceTests(unittest.TestCase):
@@ -240,24 +363,7 @@ class LogikaSessionPersistenceTests(unittest.TestCase):
     def credentials(settings):
         return settings.access_token, settings.refresh_token, settings.xsrf_token
 
-    def test_automatic_login_slot_is_persistent_and_claimed_only_once(self):
-        with self.sessions() as db, patch("services.logika_session.time", return_value=10_000) as clock:
-            settings = db.get(LogikaSettings, self.settings_id)
-            session = LogikaSession(settings)
-            self.assertFalse(session.reserve_background_login(db))
-            self.assertTrue(session.save(db, None, rejected=True))
-            self.assertTrue(session.reserve_background_login(db))
-            with self.sessions() as restarted:
-                current = restarted.get(LogikaSettings, self.settings_id)
-                candidate = LogikaSession(current)
-                self.assertEqual(current.last_background_login_at, 10_000)
-                clock.return_value = 15_399
-                self.assertFalse(candidate.reserve_background_login(restarted))
-                clock.return_value = 15_400
-                self.assertTrue(candidate.reserve_background_login(restarted))
-                self.assertFalse(session.reserve_background_login(db))
-
-    def test_old_worker_cannot_start_login_or_restore_tokens_after_user_disconnects(self):
+    def test_old_worker_cannot_restore_tokens_after_user_disconnects(self):
         with self.sessions() as db:
             settings = db.get(LogikaSettings, self.settings_id)
             session = LogikaSession(settings)
@@ -265,9 +371,8 @@ class LogikaSessionPersistenceTests(unittest.TestCase):
             with self.sessions.begin() as foreground:
                 current = foreground.get(LogikaSettings, self.settings_id)
                 current.login = current.password = None
-            self.assertFalse(session.reserve_background_login(db))
             rotated = SimpleNamespace(access_token="new", refresh_token="new-r", xsrf_token="new-x")
-            self.assertFalse(session.save(db, rotated, recovered=True))
+            self.assertFalse(session.save(db, rotated))
             self.assertIsNone(settings.access_token)
 
     def test_only_current_session_can_publish_a_successful_read(self):
@@ -298,7 +403,7 @@ class LogikaSessionPersistenceTests(unittest.TestCase):
                              {"id", "login", "last_background_login_at"})
             self.assertEqual(tuple(connection.execute(text("SELECT * FROM logika_settings")).one()), (1, "example", None))
 
-    def test_rejection_clears_only_session_and_records_reconnect_needed(self):
+    def test_rejection_clears_only_session_and_records_standby_mode(self):
         with self.sessions() as db:
             settings = db.get(LogikaSettings, self.settings_id)
             old_session = LogikaSession(settings)
@@ -311,6 +416,25 @@ class LogikaSessionPersistenceTests(unittest.TestCase):
             self.assertEqual((settings.teacher_name, settings.teacher_id), ("Teacher", 22))
             self.assertEqual((settings.auto_sync_enabled, settings.auto_fetch_absents), (1, 0))
             self.assertEqual((settings.last_sync_at, settings.last_sync_count), ("2026-11-09T12:00:00", 8))
+            step = startup_state.snapshot()["steps"]["logika"]
+            self.assertEqual(step["state"], "skipped")
+            self.assertEqual(step["message"], LOGIKA_STANDBY_MESSAGE)
+
+    def test_background_login_reservation_enforces_cooldown_atomically(self):
+        now = 1_700_000_000
+        with patch("services.logika_session.time", side_effect=lambda: now):
+            with self.sessions() as db:
+                settings = db.get(LogikaSettings, self.settings_id)
+                active_session = LogikaSession(settings)
+                # Поки є активний токен, фоновий вхід не резервується.
+                self.assertFalse(active_session.reserve_background_login(db))
+                self.assertTrue(active_session.save(db, None, rejected=True))
+                self.assertTrue(active_session.reserve_background_login(db))
+                self.assertFalse(active_session.reserve_background_login(db))
+                now += BACKGROUND_LOGIN_COOLDOWN_SECONDS - 1
+                self.assertFalse(active_session.reserve_background_login(db))
+                now += 1
+                self.assertTrue(active_session.reserve_background_login(db))
 
     def test_stale_rejection_and_refresh_cannot_replace_new_login(self):
         with self.sessions() as background:

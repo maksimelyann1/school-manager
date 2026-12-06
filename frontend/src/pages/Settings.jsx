@@ -1,10 +1,10 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import { useLocation } from 'react-router-dom'
 import { AppSelect, TimePicker } from '../components/FormControls'
 import TelegramAuthPanel from '../components/TelegramAuthPanel'
 import { useToast } from '../components/ToastProvider'
 import { getSearchVariations } from '../utils/search'
-import { API_URL, reportClientError } from '../api/client'
+import { API_URL, api, reportClientError } from '../api/client'
 
 // URL бекенду
 
@@ -21,6 +21,8 @@ const GEMINI_MODEL_OPTIONS = [
 ]
 const AI_STUDIO_API_KEY_URL = 'https://aistudio.google.com/apikey'
 const AI_STUDIO_RATE_LIMIT_URL = 'https://aistudio.google.com/rate-limit?timeRange=last-28-days'
+const LOGIKA_AUTONOMOUS_HINT = 'Програма тримає сесію активною в треї, не заважає під час уроку в браузері й автоматично відновлює доступ перед автозвітом після уроку або при запуску поза уроком.'
+const LOGIKA_MANUAL_RECONNECT_HINT = 'Вхід зі School Manager може завершити поточний сеанс цього акаунта в браузері.'
 
 function EyeIcon({ crossed = false }) {
     return (
@@ -106,11 +108,20 @@ function Settings() {
     const [logikaLoginDraft, setLogikaLoginDraft] = useState('')
     const [logikaPasswordDraft, setLogikaPasswordDraft] = useState('')
     const [logikaPasswordVisible, setLogikaPasswordVisible] = useState(false)
-    const [isLogikaLoggingIn, setIsLogikaLoggingIn] = useState(false)
-    const [isLogikaSyncing, setIsLogikaSyncing] = useState(false)
-    const [isLogikaDisconnecting, setIsLogikaDisconnecting] = useState(false)
+    const [showLogikaLoginForm, setShowLogikaLoginForm] = useState(false)
+    const [logikaAction, setLogikaAction] = useState('')
+    const logikaActionInFlight = useRef(false)
+    const logikaStatusRequest = useRef(null)
+    const logikaPanelMounted = useRef(false)
     const logikaReconnectRequired = Boolean(logikaSettings?.reconnect_required)
-    const logikaActionBusy = isLogikaLoggingIn || isLogikaSyncing || isLogikaDisconnecting
+    const logikaActionBusy = Boolean(logikaAction)
+    // Відокремлюємо реальну помилку входу (напр. невірний пароль) від штатного режиму очікування.
+    const logikaAuthError = (
+        logikaSettings?.last_error
+        && !String(logikaSettings.last_error).startsWith('Сесію Logika зараз зайнято')
+            ? logikaSettings.last_error
+            : ''
+    )
 
     // Стан для створення категорії
     const [newCategoryName, setNewCategoryName] = useState('')
@@ -189,121 +200,131 @@ function Settings() {
 
     useEffect(() => {
         fetchData()
-        loadLogikaSettings()
     }, [])
 
-    const loadLogikaSettings = async () => {
+    const loadLogikaSettings = useCallback(async () => {
+        if (!logikaPanelMounted.current || logikaStatusRequest.current) return
+        const request = new AbortController()
+        logikaStatusRequest.current = request
+        const timeout = window.setTimeout(() => request.abort(), 5000)
         try {
-            const res = await fetch(`${API_URL}/logika/settings`)
-            if (res.ok) {
-                const data = await res.json()
+            const data = await api.get('/logika/settings', { cache: 'no-store', signal: request.signal })
+            if (logikaStatusRequest.current === request && !request.signal.aborted) {
                 setLogikaSettings(data)
-                if (data.login) {
-                    setLogikaLoginDraft(data.login)
-                }
             }
         } catch (err) {
-            console.error('Помилка завантаження Logika:', err)
+            if (!request.signal.aborted) console.error('Помилка завантаження Logika:', err)
+        } finally {
+            window.clearTimeout(timeout)
+            if (logikaStatusRequest.current === request) logikaStatusRequest.current = null
+        }
+    }, [])
+
+    useEffect(() => {
+        logikaPanelMounted.current = true
+        const refresh = () => {
+            if (!document.hidden && !logikaActionInFlight.current) void loadLogikaSettings()
+        }
+        refresh()
+        const timer = window.setInterval(refresh, 15000)
+        window.addEventListener('focus', refresh)
+        document.addEventListener('visibilitychange', refresh)
+        return () => {
+            logikaPanelMounted.current = false
+            window.clearInterval(timer)
+            window.removeEventListener('focus', refresh)
+            document.removeEventListener('visibilitychange', refresh)
+            logikaStatusRequest.current?.abort()
+            logikaStatusRequest.current = null
+        }
+    }, [loadLogikaSettings])
+
+    const runLogikaAction = async (action, work) => {
+        if (logikaActionInFlight.current) return
+        logikaActionInFlight.current = true
+        logikaStatusRequest.current?.abort()
+        logikaStatusRequest.current = null
+        setLogikaAction(action)
+        try {
+            await work()
+        } finally {
+            await loadLogikaSettings()
+            logikaActionInFlight.current = false
+            if (logikaPanelMounted.current) setLogikaAction('')
         }
     }
 
-    const handleLogikaLogin = async (e) => {
-        if (e) e.preventDefault()
-        if (logikaActionBusy) return
-        if (!logikaLoginDraft.trim() || !logikaPasswordDraft.trim()) {
+    const handleLogikaLogin = (e) => {
+        e.preventDefault()
+        const login = logikaLoginDraft.trim()
+        const password = logikaPasswordDraft.trim()
+        if (!login || !password) {
             setAlert({ type: 'warning', text: 'Введіть логін та пароль Logika' })
             return
         }
-        setIsLogikaLoggingIn(true)
-        try {
-            const res = await fetch(`${API_URL}/logika/login`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    login: logikaLoginDraft.trim(),
-                    password: logikaPasswordDraft.trim(),
-                }),
-            })
-            let data = {}
+        return runLogikaAction('login', async () => {
             try {
-                data = await res.json()
-            } catch (_) {
-                const text = await res.text().catch(() => '')
-                data = { detail: text || 'Некоректна відповідь сервера' }
+                const data = await api.post('/logika/login', { login, password })
+                setAlert({ type: 'success', text: data.message || 'Успішно підключено до Logika' })
+                setLogikaLoginDraft('')
+                setLogikaPasswordDraft('')
+                setLogikaPasswordVisible(false)
+                setShowLogikaLoginForm(false)
+            } catch (err) {
+                setAlert({ type: 'error', text: err.message || 'Помилка авторизації Logika' })
             }
-            if (!res.ok) {
-                throw new Error(data.detail || 'Не вдалося увійти в Logika')
-            }
-            setAlert({ type: 'success', text: data.message || 'Успішно підключено до Logika' })
-            setLogikaPasswordDraft('')
-            setLogikaPasswordVisible(false)
-            await loadLogikaSettings()
-        } catch (err) {
-            setAlert({ type: 'error', text: err.message || 'Помилка авторизації Logika' })
-        } finally {
-            setIsLogikaLoggingIn(false)
-        }
+        })
     }
 
-    const handleLogikaSync = async () => {
-        if (logikaReconnectRequired || logikaActionBusy) return
-        setIsLogikaSyncing(true)
+    // Швидке відновлення сесії збереженим акаунтом в один клік без повторного введення пароля
+    const handleLogikaReconnect = () => runLogikaAction('reconnect', async () => {
         try {
-            const res = await fetch(`${API_URL}/logika/sync-schedule`, {
-                method: 'POST',
-            })
-            let data = {}
-            try {
-                data = await res.json()
-            } catch (_) {
-                const text = await res.text().catch(() => '')
-                data = { detail: text || 'Некоректна відповідь сервера' }
-            }
-            if (!res.ok) {
-                throw new Error(data.detail || 'Помилка синхронізації')
-            }
-            setAlert({ type: 'success', text: data.message || 'Розклад Logika успішно оновлено' })
+            const data = await api.post('/logika/reconnect')
+            setAlert({ type: 'success', text: data.message || 'Підключення до Logika відновлено' })
+            setShowLogikaLoginForm(false)
         } catch (err) {
-            setAlert({ type: 'error', text: err.message || 'Помилка синхронізації' })
-        } finally {
-            await loadLogikaSettings()
-            setIsLogikaSyncing(false)
+            setAlert({ type: 'error', text: err.message || 'Не вдалося відновити підключення до Logika' })
         }
+    })
+
+    const handleLogikaSync = async () => {
+        if (logikaReconnectRequired) return
+        return runLogikaAction('sync', async () => {
+            try {
+                const data = await api.post('/logika/sync-schedule')
+                setAlert({ type: 'success', text: data.message || 'Розклад Logika успішно оновлено' })
+            } catch (err) {
+                setAlert({ type: 'error', text: err.message || 'Помилка синхронізації' })
+            }
+        })
     }
 
     const handleLogikaDisconnect = async () => {
-        if (logikaActionBusy) return
+        if (logikaActionInFlight.current) return
         if (!window.confirm('Ви впевнені, що хочете вийти з акаунта Logika?')) return
-        setIsLogikaDisconnecting(true)
-        try {
-            const res = await fetch(`${API_URL}/logika/disconnect`, { method: 'POST' })
-            if (res.ok) {
+        return runLogikaAction('disconnect', async () => {
+            try {
+                await api.post('/logika/disconnect')
                 setAlert({ type: 'info', text: 'Акаунт Logika відключено' })
+                setLogikaLoginDraft('')
                 setLogikaPasswordDraft('')
-                await loadLogikaSettings()
+                setLogikaPasswordVisible(false)
+                setShowLogikaLoginForm(false)
+            } catch (err) {
+                setAlert({ type: 'error', text: err.message || 'Помилка відключення' })
             }
-        } catch (err) {
-            setAlert({ type: 'error', text: 'Помилка відключення' })
-        } finally {
-            setIsLogikaDisconnecting(false)
-        }
+        })
     }
 
-    const handleLogikaToggle = async (field, value) => {
+    const handleLogikaToggle = (field, value) => runLogikaAction('toggle', async () => {
         try {
-            const res = await fetch(`${API_URL}/logika/update-settings`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ [field]: value }),
-            })
-            if (res.ok) {
-                setLogikaSettings((prev) => ({ ...prev, [field]: value }))
-                setAlert({ type: 'success', text: 'Налаштування збережено' })
-            }
+            await api.post('/logika/update-settings', { [field]: value })
+            setLogikaSettings((prev) => ({ ...prev, [field]: value }))
+            setAlert({ type: 'success', text: 'Налаштування збережено' })
         } catch (err) {
-            setAlert({ type: 'error', text: 'Не вдалося оновити налаштування' })
+            setAlert({ type: 'error', text: err.message || 'Не вдалося оновити налаштування' })
         }
-    }
+    })
 
     const fetchData = async () => {
         setLoading(true)
@@ -1448,8 +1469,10 @@ function Settings() {
                             <div>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
                                     <span style={{ display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', background: logikaReconnectRequired ? 'var(--warning, #f59e0b)' : 'var(--success, #22c55e)' }} />
-                                    <strong style={{ fontSize: '1rem' }}>
-                                        {logikaReconnectRequired ? 'Сесію Logika втрачено' : logikaSettings.teacher_name ? `Викладач: ${logikaSettings.teacher_name}` : 'Підключено'}
+                                    <strong role="status" style={{ fontSize: '1rem' }}>
+                                        {logikaReconnectRequired
+                                            ? 'Автономне очікування (сесія в браузері)'
+                                            : logikaSettings.teacher_name ? `Викладач: ${logikaSettings.teacher_name}` : 'Підключено'}
                                     </strong>
                                 </div>
                                 <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
@@ -1459,25 +1482,69 @@ function Settings() {
                                     ) : null}
                                 </div>
                             </div>
-                            <div style={{ display: 'flex', gap: '8px' }}>
-                                <button
-                                    type="button"
-                                    className="btn btn-primary btn-sm"
-                                    onClick={handleLogikaSync}
-                                    disabled={logikaReconnectRequired || logikaActionBusy}
-                                >
-                                    {isLogikaSyncing ? 'Синхронізація...' : '🔄 Синхронізувати розклад'}
-                                </button>
+                            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                                {logikaReconnectRequired ? (
+                                    <button
+                                        type="button"
+                                        className="btn btn-primary btn-sm"
+                                        onClick={handleLogikaReconnect}
+                                        disabled={logikaActionBusy}
+                                        title={LOGIKA_MANUAL_RECONNECT_HINT}
+                                    >
+                                        {logikaAction === 'reconnect' ? 'Відновлення…' : '🔄 Відновити зараз'}
+                                    </button>
+                                ) : (
+                                    <button
+                                        type="button"
+                                        className="btn btn-primary btn-sm"
+                                        onClick={handleLogikaSync}
+                                        disabled={logikaActionBusy}
+                                    >
+                                        {logikaAction === 'sync' ? 'Синхронізація...' : '🔄 Синхронізувати розклад'}
+                                    </button>
+                                )}
                                 <button
                                     type="button"
                                     className="btn btn-secondary btn-sm"
                                     onClick={handleLogikaDisconnect}
                                     disabled={logikaActionBusy}
                                 >
-                                    {isLogikaDisconnecting ? 'Вихід...' : 'Вийти'}
+                                    {logikaAction === 'disconnect' ? 'Вихід...' : 'Вийти'}
                                 </button>
                             </div>
                         </div>
+
+                        {logikaReconnectRequired && (
+                            <div style={{ marginTop: '12px', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
+                                {logikaAuthError && (
+                                    <p style={{ margin: '0 0 8px', color: 'var(--danger, #ef4444)', fontWeight: 500 }}>
+                                        {logikaAuthError}
+                                    </p>
+                                )}
+                                <p style={{ margin: '0 0 6px' }}>{LOGIKA_AUTONOMOUS_HINT}</p>
+                                <p id="logika-browser-warning" style={{ margin: '0 0 10px', fontSize: '0.84rem' }}>
+                                    {LOGIKA_MANUAL_RECONNECT_HINT}
+                                </p>
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    aria-expanded={showLogikaLoginForm}
+                                    aria-controls={showLogikaLoginForm ? 'logika-login-form' : undefined}
+                                    onClick={() => {
+                                        setShowLogikaLoginForm((shown) => {
+                                            const next = !shown
+                                            if (next && !logikaLoginDraft && logikaSettings.login) {
+                                                setLogikaLoginDraft(logikaSettings.login)
+                                            }
+                                            return next
+                                        })
+                                    }}
+                                    disabled={logikaActionBusy}
+                                >
+                                    {showLogikaLoginForm ? 'Сховати поля входу' : 'Змінити логін або пароль'}
+                                </button>
+                            </div>
+                        )}
 
                         <div style={{ marginTop: '16px', display: 'flex', flexDirection: 'column' }}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', flexWrap: 'wrap', paddingBottom: '14px', borderBottom: '1px solid var(--border)' }}>
@@ -1502,6 +1569,7 @@ function Settings() {
                                         type="checkbox"
                                         checked={!!logikaSettings.auto_fetch_absents}
                                         onChange={(e) => handleLogikaToggle('auto_fetch_absents', e.target.checked)}
+                                        disabled={logikaActionBusy}
                                         style={{ display: 'none' }}
                                     />
                                     <span style={{
@@ -1553,6 +1621,7 @@ function Settings() {
                                         type="checkbox"
                                         checked={!!logikaSettings.auto_sync_enabled}
                                         onChange={(e) => handleLogikaToggle('auto_sync_enabled', e.target.checked)}
+                                        disabled={logikaActionBusy}
                                         style={{ display: 'none' }}
                                     />
                                     <span style={{
@@ -1585,13 +1654,8 @@ function Settings() {
                     </div>
                 )}
 
-                {(!logikaSettings?.is_configured || logikaReconnectRequired) && (
-                    <form onSubmit={handleLogikaLogin} style={{ maxWidth: '500px', marginTop: logikaReconnectRequired ? '20px' : 0 }}>
-                        {logikaReconnectRequired && (
-                            <div role="status" style={{ marginBottom: '14px', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-                                <p style={{ margin: 0 }}>School Manager спробує відновити доступ, коли буде готовий автозвіт. Фоновий вхід можливий не частіше ніж раз на 90 хвилин. Якщо доступ потрібен зараз, перепідключіть Logika нижче.</p>
-                            </div>
-                        )}
+                {logikaSettings && (!logikaSettings.is_configured || (logikaReconnectRequired && showLogikaLoginForm)) && (
+                    <form id="logika-login-form" onSubmit={handleLogikaLogin} style={{ maxWidth: '500px', marginTop: logikaReconnectRequired ? '20px' : 0 }}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', marginBottom: '16px' }}>
                             <label className="form-group" style={{ margin: 0 }}>
                                 <span className="form-label">Логін Logika</span>
@@ -1601,6 +1665,7 @@ function Settings() {
                                     value={logikaLoginDraft}
                                     onChange={(e) => setLogikaLoginDraft(e.target.value)}
                                     placeholder="Введіть ваш логін"
+                                    autoComplete="username"
                                     disabled={logikaActionBusy}
                                     required
                                 />
@@ -1615,6 +1680,7 @@ function Settings() {
                                         value={logikaPasswordDraft}
                                         onChange={(e) => setLogikaPasswordDraft(e.target.value)}
                                         placeholder="Введіть ваш пароль"
+                                        autoComplete="current-password"
                                         disabled={logikaActionBusy}
                                         required
                                     />
@@ -1623,6 +1689,7 @@ function Settings() {
                                         className="parents-secret-toggle"
                                         onClick={() => setLogikaPasswordVisible(!logikaPasswordVisible)}
                                         aria-label="Перемкнути видимість пароля"
+                                        disabled={logikaActionBusy}
                                     >
                                         <EyeIcon crossed={logikaPasswordVisible} />
                                     </button>
@@ -1635,12 +1702,17 @@ function Settings() {
                                 type="submit"
                                 className="btn btn-primary"
                                 disabled={logikaActionBusy}
+                                aria-describedby={logikaReconnectRequired ? 'logika-browser-warning' : 'logika-login-browser-warning'}
                             >
-                                {isLogikaLoggingIn ? 'Вхід у Logika...' : logikaReconnectRequired ? 'Перепідключити Logika' : 'Увійти в Logika'}
+                                {logikaAction === 'login'
+                                    ? 'Підключаємо…'
+                                    : logikaReconnectRequired ? 'Зберегти та підключити' : 'Підключити Logika'}
                             </button>
-                            <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-                                Вхід зі School Manager може завершити інший активний сеанс цього акаунта Logika, зокрема в Chrome.
-                            </span>
+                            {!logikaReconnectRequired && (
+                                <span id="logika-login-browser-warning" style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                                    {LOGIKA_AUTONOMOUS_HINT}
+                                </span>
+                            )}
                         </div>
                     </form>
                 )}

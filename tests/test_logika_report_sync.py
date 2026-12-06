@@ -19,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from logika_client import LogikaAuthError, LogikaClient, LogikaSessionExpired, parse_attendance
 from models import Base, Group, LogikaSettings, ParentReportLesson, ParentReportRun, ParentReportSettings
 from routers import logika, parents_report as reports
+from services.logika_session import BACKGROUND_LOGIN_COOLDOWN_SECONDS
 from startup_state import startup_state
 
 
@@ -93,6 +94,9 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
             self.stack.enter_context(patch.object(reports, target, value))
         self.stack.enter_context(patch.object(logika, "datetime", Clock))
         self.stack.enter_context(patch.object(logika, "_sync_lock", asyncio.Lock()))
+        shared_credentials = asyncio.Lock()
+        self.stack.enter_context(patch.object(logika, "credential_lock", shared_credentials))
+        self.stack.enter_context(patch("services.logika_session.credential_lock", shared_credentials))
         self.log = self.stack.enter_context(patch.object(reports, "log_event"))
         self.stack.enter_context(patch.object(logika, "log_event"))
         self.source = self.stack.enter_context(patch.object(
@@ -365,8 +369,9 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scheduler_reauth_cooldown_survives_new_sessions_and_report_recovers_once(self):
         started_at = self.now
-        self.client.get_attendance.side_effect = LogikaSessionExpired()
+        self.client.get_attendance.side_effect = LogikaSessionExpired("invalid_refresh_token")
         self.client.authenticate.side_effect = LogikaAuthError("Тимчасова помилка входу")
+        cooldown_minutes = BACKGROUND_LOGIN_COOLDOWN_SECONDS // 60
 
         with patch("services.logika_session.time", side_effect=lambda: self.now.timestamp()):
             for seconds in (0, 30, 60):
@@ -375,6 +380,11 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.client.authenticate.assert_called_once_with()
 
             self.db.expire_all()
+            pending = reports._collect_pending(self.db, self.settings)
+            self.assertEqual([item["id"] for item in pending], [self.lesson.id])
+            self.assertFalse(pending[0]["manual_required"])
+            self.assertIsNone(self.config.access_token)
+            self.assertIsNotNone(self.config.last_background_login_at)
             self.assertEqual(self.lesson.last_report_date, "25-08-2026")
             self.assertEqual(self.db.query(ParentReportRun).count(), 0)
             self.ai.post.assert_not_awaited()
@@ -393,12 +403,12 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
             restarted_engine = create_engine(self.engine.url)
             try:
                 with patch.object(reports, "SessionLocal", sessionmaker(bind=restarted_engine)):
-                    self.now = started_at + timedelta(minutes=90, seconds=-1)
+                    self.now = started_at + timedelta(minutes=cooldown_minutes, seconds=-1)
                     await reports.process_auto_reports()
                     self.client.authenticate.assert_called_once_with()
                     self.send.assert_not_awaited()
 
-                    self.now = started_at + timedelta(minutes=90)
+                    self.now = started_at + timedelta(minutes=cooldown_minutes)
                     await reports.process_auto_reports()
                     await reports.process_auto_reports()
             finally:
@@ -413,7 +423,7 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scheduler_does_not_reauth_again_when_browser_revokes_new_session(self):
         self.client.get_group_schedule.return_value = [platform_lesson(contentType="INDIVIDUAL", studentsAmount=1)]
-        self.client.get_attendance.side_effect = LogikaSessionExpired()
+        self.client.get_attendance.side_effect = LogikaSessionExpired("invalid_refresh_token")
 
         def authenticate():
             self.client.access_token = "renewed-access"
@@ -428,7 +438,8 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
             self.db.expire_all()
             self.assertEqual(self.config.access_token, "renewed-access")
 
-            self.client.get_group_schedule.side_effect = LogikaSessionExpired()
+            # Браузер відкликав щойно відновлену сесію — програма не входить повторно щохвилини.
+            self.client.get_group_schedule.side_effect = LogikaSessionExpired("invalid_refresh_token")
             for _ in range(2):
                 self.now += timedelta(seconds=30)
                 await reports.process_auto_reports()
@@ -437,6 +448,33 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         self.ai.post.assert_not_awaited()
         self.send.assert_not_awaited()
         self.assertEqual(self.db.query(ParentReportRun).count(), 0)
+
+    async def test_missing_access_keeps_linked_report_pending_without_login_or_read(self):
+        self.config.login = self.config.password = self.config.access_token = None
+        self.db.commit()
+        started_at = self.now
+        for minutes in (0, 30, 100):
+            self.now = started_at + timedelta(minutes=minutes)
+            await reports.process_auto_reports()
+        pending = reports._collect_pending(self.db, self.settings)
+        self.assertEqual([item["id"] for item in pending], [self.lesson.id])
+        self.assertFalse(pending[0]["manual_required"])
+        self.assertEqual(self.db.query(ParentReportRun).count(), 0)
+        self.client.authenticate.assert_not_called()
+        self.client.get_group_schedule.assert_not_called()
+        self.ai.post.assert_not_awaited()
+        self.send.assert_not_awaited()
+
+    async def test_preview_with_revoked_access_does_not_log_in_or_prepare_stale_report(self):
+        self.client.get_group_schedule.side_effect = LogikaSessionExpired("invalid_refresh_token")
+        payload = reports.SendReportRequest(lesson_id=self.lesson.id, lesson_date="2026-09-01")
+        with self.assertRaises(reports.ReportLogikaReconnectRequired):
+            await reports.preview_manual_report(payload, self.db)
+        self.assertIsNone(self.config.access_token)
+        self.assertEqual(self.db.query(ParentReportRun).count(), 0)
+        self.client.authenticate.assert_not_called()
+        self.ai.post.assert_not_awaited()
+        self.send.assert_not_awaited()
 
     async def test_scheduler_does_not_reauth_before_report_is_due_or_while_group_is_paused(self):
         self.config.access_token = None
@@ -855,7 +893,7 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
         self.send.assert_not_awaited()
 
-    async def test_slow_failed_schedule_cannot_replace_a_newer_successful_read(self):
+    async def test_report_waits_for_inflight_logika_io_then_recovers_status(self):
         entered, release = threading.Event(), threading.Event()
 
         def offline_schedule(**kwargs):
@@ -866,17 +904,20 @@ class LogikaReportSyncTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_schedule.side_effect = offline_schedule
         other = self.sessions()
         work = asyncio.create_task(logika.sync_schedule(other))
+        report_read = None
         try:
             self.assertTrue(await asyncio.to_thread(entered.wait, 1))
-            await self.sync()
-            self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
+            report_read = asyncio.create_task(self.sync())
+            await asyncio.sleep(0)
+            self.client.get_group_schedule.assert_not_called()
             release.set()
             with self.assertRaises(HTTPException):
                 await work
+            await report_read
             self.assertEqual(startup_state.snapshot()['steps']['logika']['state'], 'done')
         finally:
             release.set()
-            await asyncio.gather(work, return_exceptions=True)
+            await asyncio.gather(*(task for task in (work, report_read) if task is not None), return_exceptions=True)
             other.close()
 
     async def test_unverifiable_lesson_never_uses_old_material(self):
