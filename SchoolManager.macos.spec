@@ -118,8 +118,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "School Manager",
         "CFBundleDisplayName": "School Manager",
-        "CFBundleShortVersionString": "2.21",
-        "CFBundleVersion": "2.21.0",
+        "CFBundleShortVersionString": "2.22",
+        "CFBundleVersion": "2.22.0",
         "NSHighResolutionCapable": True,
     },
 )

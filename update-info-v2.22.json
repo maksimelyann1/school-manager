@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.22",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.22/SchoolManager_Setup.exe",
+  "changelog": "• Головна панель: виправлено обрізання світіння кнопки «Оновити» та тіней карток при наведенні миші.\n• Віджети: усі покращення v2.21 (вибір дати кліком у «Календарі», прострочені справи у «Моїх справах», перехід у розклад із «Найближчих уроків», кольори записів і живий відгук оновлення).",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.22/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.22/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}
