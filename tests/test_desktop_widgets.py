@@ -175,6 +175,7 @@ class WidgetPersistenceTests(unittest.TestCase):
         manager.open_target = lambda **kwargs: kwargs
         api = WidgetApi(manager, '11111111111111111111111111111111')
         self.assertEqual(api.open_widget_lesson(12), {'lesson_id': 12})
+        self.assertEqual(api.open_widget_schedule(), {'schedule': True})
         with self.assertRaises(ValueError): api.update_widget({'opacity': 0})
         self.assertEqual(self.logs, ['Не вдалося змінити віджет: ValueError'])
 

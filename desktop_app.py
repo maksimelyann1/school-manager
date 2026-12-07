@@ -726,7 +726,7 @@ class SplashApi:
         _quit_application()
 
 
-def _open_widget_target(date=None, item_id=None, lesson_id=None, reports=False):
+def _open_widget_target(date=None, item_id=None, lesson_id=None, reports=False, schedule=False):
     from datetime import date as calendar_date
     from urllib.parse import urlencode
     if not _window:
@@ -736,12 +736,14 @@ def _open_widget_target(date=None, item_id=None, lesson_id=None, reports=False):
         if type(lesson_id) is not int or lesson_id <= 0:
             raise ValueError('Некоректний урок')
         params = {'tab': 'pending' if reports else 'schedule', 'lesson_id': lesson_id}
+    elif schedule:
+        params = {'tab': 'schedule'}
     if date:
         params['lesson_date' if reports else 'date'] = calendar_date.fromisoformat(date).isoformat()
     if item_id:
         uuid.UUID(item_id)
         params['item_id'] = item_id
-    route = '/parents-report' if reports or lesson_id is not None else '/tasks'
+    route = '/parents-report' if reports or schedule or lesson_id is not None else '/tasks'
     target = route + ('?' + urlencode(params) if params else '')
     _window.show()
     hwnd = _get_window_hwnd(_window)

@@ -123,6 +123,9 @@ class WidgetApi:
     def open_widget_lesson(self, lesson_id):
         return widget_action(self._manager, 'open_target', lesson_id=lesson_id)
 
+    def open_widget_schedule(self):
+        return widget_action(self._manager, 'open_target', schedule=True)
+
     def open_widget_report(self, lesson_id=None, lesson_date=None):
         return widget_action(self._manager, 'open_target', lesson_id=lesson_id, date=lesson_date, reports=True)
 
