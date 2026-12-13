@@ -273,6 +273,23 @@ class ParentReportNotification(Base):
     notified_at = Column(String, nullable=False)
 
 
+class ParentReportLogikaSlot(Base):
+    """Кешовані реальні заняття групи з розкладу платформи Logika"""
+    __tablename__ = "parent_report_logika_slots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    lesson_id = Column(Integer, ForeignKey("parent_report_lessons.id"), nullable=False, index=True)
+    logika_group_id = Column(Integer, nullable=False, index=True)
+    logika_schedule_id = Column(Integer, nullable=False, index=True)
+    lesson_date = Column(String, nullable=False, index=True)
+    start_at = Column(String, nullable=False)
+    end_at = Column(String, nullable=False)
+    duration_minutes = Column(Integer, nullable=False, default=90)
+    lesson_code = Column(String, nullable=True)
+    lesson_title = Column(Text, nullable=True)
+    synced_at = Column(String, nullable=False)
+
+
 class LogikaSettings(Base):
     """Налаштування інтеграції з Logika Backoffice"""
     __tablename__ = "logika_settings"

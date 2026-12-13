@@ -137,17 +137,19 @@ class WidgetApi:
 
 
 class WidgetManager:
-    def __init__(self, path, open_target, log, base_url='http://127.0.0.1:8001', create_window=None):
+    def __init__(self, path, open_target, log, base_url='http://127.0.0.1:8001', create_window=None, on_system_shutdown=None):
         import webview
         self.path = Path(path)
         self.open_target, self.log, self.base_url = open_target, log, base_url
         self.create_window = create_window or webview.create_window
+        self.on_system_shutdown = on_system_shutdown
         self.windows, self.timers, self.applied, self.widgets = {}, {}, {}, []
         self._native_forms = {}
         self.lock = threading.RLock()
         self.stopping, self.started = False, False
         self.display_timer = None
         self._display_handler = None
+        self._session_ending_handler = None
         self.load_error = None
         self._load()
 
@@ -213,11 +215,33 @@ class WidgetManager:
                 from Microsoft.Win32 import SystemEvents
                 self._display_handler = lambda *_: self._display_changed()
                 SystemEvents.DisplaySettingsChanged += self._display_handler
+                self._session_ending_handler = lambda *_: self._handle_system_shutdown()
+                SystemEvents.SessionEnding += self._session_ending_handler
             except Exception as error:
                 self.log(f'Віджети: події екранів, {type(error).__name__}')
         for widget in list(self.widgets):
             if widget['visible']:
                 self._show(widget)
+
+    def begin_system_shutdown(self):
+        """Фіксує завершення роботи ОС/програми, щоб закриття вікон не вимикало віджети в конфігу."""
+        with self.lock:
+            self.stopping = True
+            for timer in self.timers.values():
+                timer.cancel()
+            self.timers.clear()
+            if self.display_timer:
+                self.display_timer.cancel()
+                self.display_timer = None
+
+    def _handle_system_shutdown(self):
+        self.begin_system_shutdown()
+        callback = self.on_system_shutdown
+        if callback:
+            try:
+                callback()
+            except Exception as error:
+                self.log(f'Віджети: завершення сесії, {type(error).__name__}')
 
     def create(self, kind):
         with self.lock:
@@ -265,6 +289,8 @@ class WidgetManager:
             if not current or current[0] is not window:
                 if current:
                     current[1].HandleCreated -= current[2]
+                    if len(current) > 3 and current[3] is not None and hasattr(current[1], 'FormClosing'):
+                        current[1].FormClosing -= current[3]
                 def refresh_style(sender):
                     try:
                         if not sender.IsDisposed and sender.IsHandleCreated:
@@ -277,8 +303,17 @@ class WidgetManager:
                     # Form.CreateHandle can overwrite ExStyle after HandleCreated is raised.
                     from System import Action
                     sender.BeginInvoke(Action(lambda: refresh_style(sender)))
+                def handle_closing(_sender, args):
+                    # При вимкненні Windows або закритті процесу не перетираємо visible=False
+                    reason = str(getattr(args, 'CloseReason', ''))
+                    if reason in {'WindowsShutDown', 'ApplicationExitCall', 'TaskManagerClosing'}:
+                        self._handle_system_shutdown()
                 form.HandleCreated += handle_created
-                self._native_forms[widget_id] = (window, form, handle_created)
+                closing_handler = None
+                if hasattr(form, 'FormClosing'):
+                    form.FormClosing += handle_closing
+                    closing_handler = handle_closing
+                self._native_forms[widget_id] = (window, form, handle_created, closing_handler)
             # WinForms can recreate the HWND here; subscribe before changing the property.
             form.ShowInTaskbar = False
             _set_widget_window_style(form)
@@ -353,7 +388,10 @@ class WidgetManager:
             window = self.windows.get(widget_id)
             if self.stopping or not window or widget_id not in self.applied:
                 return
-            if not self._find(widget_id)['locked'] or self._bounds(window) == self.applied[widget_id]:
+            # Не робимо WinAPI GetWindowRect під час перетягування незакріпленого віджета
+            if not self._find(widget_id)['locked']:
+                return
+            if self._bounds(window) == self.applied[widget_id]:
                 return
             timer = self.timers.pop(widget_id, None)
             if timer:
@@ -422,6 +460,8 @@ class WidgetManager:
             if native and native[0] is window:
                 self._native_forms.pop(widget_id)
                 native[1].HandleCreated -= native[2]
+                if len(native) > 3 and native[3] is not None and hasattr(native[1], 'FormClosing'):
+                    native[1].FormClosing -= native[3]
             registered = self.windows.get(widget_id) is window
             if registered:
                 self.windows.pop(widget_id, None)
@@ -545,11 +585,23 @@ class WidgetManager:
             self.timers.clear()
             if self.display_timer:
                 self.display_timer.cancel()
+                self.display_timer = None
             windows = list(self.windows.values())
             self.windows.clear()
-        if self._display_handler:
-            from Microsoft.Win32 import SystemEvents
-            SystemEvents.DisplaySettingsChanged -= self._display_handler
-            self._display_handler = None
+        if self._display_handler or self._session_ending_handler:
+            try:
+                from Microsoft.Win32 import SystemEvents
+                if self._display_handler:
+                    SystemEvents.DisplaySettingsChanged -= self._display_handler
+                    self._display_handler = None
+                if self._session_ending_handler:
+                    SystemEvents.SessionEnding -= self._session_ending_handler
+                    self._session_ending_handler = None
+            except Exception:
+                self._display_handler = None
+                self._session_ending_handler = None
         for window in windows:
-            window.destroy()
+            try:
+                window.destroy()
+            except Exception:
+                pass

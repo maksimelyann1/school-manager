@@ -6,6 +6,8 @@ import { PLANNER_COLORS } from '../utils/plannerValues'
 import { announceChange, desktopCall, widgetChannel, widgetKinds } from './bridge'
 
 const TZ = 'Europe/Kyiv'
+const AUTO_REFRESH_MS = 180_000
+const FOCUS_THROTTLE_MS = 15_000
 const now = () => DateTime.now().setZone(TZ)
 const day = () => now().toISODate()
 const labels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Нд']
@@ -119,6 +121,9 @@ export default function WidgetSurface() {
     const mounted = useRef(false)
     const busy = useRef(false)
     const requestGeneration = useRef(0)
+    const lastLoadAt = useRef(0)
+    const lastPayloadKey = useRef('')
+    const loadRef = useRef(null)
     const resizeStart = useRef(null)
     const resizeOutput = useRef(null)
     const [resizeHint, setResizeHint] = useState(null)
@@ -184,9 +189,14 @@ export default function WidgetSurface() {
             }
 
             if (current.signal.aborted || !mounted.current || generation !== requestGeneration.current) return
-            if (reportsMeta) setReportSummary(reportsMeta)
-            setItems(entries)
-            setError('')
+            lastLoadAt.current = Date.now()
+            const payloadKey = JSON.stringify({ entries, reportsMeta })
+            if (payloadKey !== lastPayloadKey.current) {
+                lastPayloadKey.current = payloadKey
+                if (reportsMeta) setReportSummary(reportsMeta)
+                setItems(entries)
+            }
+            setError(prev => (prev ? '' : prev))
         } catch (err) {
             if (err.name !== 'AbortError' && mounted.current) setError('Не вдалося оновити дані. Попередні записи збережено.')
         } finally {
@@ -197,21 +207,47 @@ export default function WidgetSurface() {
         }
     }, [widget?.kind, from, until])
 
+    loadRef.current = load
+
+    // Первинне завантаження та перезавантаження при зміні типу віджета чи місяця
     useEffect(() => {
         load()
-        const refresh = () => {
-            if (!document.hidden) {
-                setToday(day())
-                setClock(now().toMillis())
-                load()
-            }
-        }
-        const timer = setInterval(refresh, 60000)
-        window.addEventListener('focus', refresh)
-        const channel = window.BroadcastChannel ? new BroadcastChannel(widgetChannel) : null
-        if (channel) channel.onmessage = refresh
-        return () => { clearInterval(timer); controller.current?.abort(); window.removeEventListener('focus', refresh); channel?.close() }
+        return () => controller.current?.abort()
     }, [load])
+
+    // Економне фонове автооновлення (раз на 3 хв) + миттєва реакція на BroadcastChannel і focus із throttle
+    useEffect(() => {
+        const refreshQuiet = () => {
+            if (document.hidden) return
+            const currentDay = day()
+            setToday(prev => (prev === currentDay ? prev : currentDay))
+            loadRef.current?.()
+        }
+        const onFocus = () => {
+            if (document.hidden) return
+            if (Date.now() - lastLoadAt.current < FOCUS_THROTTLE_MS) return
+            refreshQuiet()
+        }
+        const timer = setInterval(refreshQuiet, AUTO_REFRESH_MS)
+        window.addEventListener('focus', onFocus)
+        const channel = window.BroadcastChannel ? new BroadcastChannel(widgetChannel) : null
+        if (channel) channel.onmessage = refreshQuiet
+        return () => {
+            clearInterval(timer)
+            window.removeEventListener('focus', onFocus)
+            channel?.close()
+        }
+    }, [])
+
+    // Локальний відлік часу щохвилини потрібен лише віджету «Найближчі уроки»
+    useEffect(() => {
+        if (widget?.kind !== 'lessons') return undefined
+        const tick = () => {
+            if (!document.hidden) setClock(now().toMillis())
+        }
+        const timer = setInterval(tick, 60_000)
+        return () => clearInterval(timer)
+    }, [widget?.kind])
 
     // Закриття форми швидкого створення клавішею Escape
     useEffect(() => {
@@ -372,7 +408,32 @@ export default function WidgetSurface() {
     }, [])
 
     const calendarDays = useMemo(() => Array.from({ length: 42 }, (_, index) => first.plus({ days: index })), [month])
-    const rows = widget?.kind === 'calendar' ? items.filter(item => itemOnDay(item, selected)) : items
+    // Обчислюємо кількість подій по днях один раз у useMemo замість 42×N парсингів дат на кожен рендер
+    const dayCounts = useMemo(() => {
+        if (widget?.kind !== 'calendar' || !items.length) return new Map()
+        const counts = new Map()
+        const rangeStart = calendarDays[0]?.toISODate()
+        const rangeEnd = calendarDays[calendarDays.length - 1]?.toISODate()
+        for (const item of items) {
+            const start = item.time ? DateTime.fromISO(item.start).setZone(TZ).toISODate() : item.date
+            const end = item.time ? DateTime.fromISO(item.end || item.start).setZone(TZ).minus({ milliseconds: 1 }).toISODate() : (item.end_date || item.date)
+            if (!start || !end || end < rangeStart || start > rangeEnd) continue
+            const clampedStart = start < rangeStart ? rangeStart : start
+            const clampedEnd = end > rangeEnd ? rangeEnd : end
+            let cursor = DateTime.fromISO(clampedStart)
+            const stop = DateTime.fromISO(clampedEnd)
+            while (cursor <= stop) {
+                const key = cursor.toISODate()
+                counts.set(key, (counts.get(key) || 0) + 1)
+                cursor = cursor.plus({ days: 1 })
+            }
+        }
+        return counts
+    }, [widget?.kind, items, calendarDays])
+    const rows = useMemo(
+        () => (widget?.kind === 'calendar' ? items.filter(item => itemOnDay(item, selected)) : items),
+        [widget?.kind, items, selected],
+    )
     const overdueCount = widget?.kind === 'agenda' ? rows.filter(item => item._overdue).length : 0
     const calendars = (google?.calendars || []).filter(calendar => calendar.writable && calendar.visible)
     const currentNow = useMemo(() => DateTime.fromMillis(clock).setZone(TZ), [clock])
@@ -408,7 +469,7 @@ export default function WidgetSurface() {
                     {labels.map(label => <span className="widget-weekday" key={label}>{label}</span>)}
                     {calendarDays.map(date => {
                         const key = date.toISODate()
-                        const count = items.filter(item => itemOnDay(item, key)).length
+                        const count = dayCounts.get(key) || 0
                         return (
                             <button
                                 key={key}

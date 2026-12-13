@@ -39,6 +39,7 @@ tmp_gist_repo/
 # IDE
 .vscode/
 .idea/
+.agents/
 
 # Windows
 Thumbs.db

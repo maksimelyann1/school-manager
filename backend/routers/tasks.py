@@ -333,6 +333,7 @@ def list_calendar_lessons(
 
     items = []
     total_days = (end - start).days
+    from routers.parents_report import _logika_slots_for_lesson
     for lesson in lessons:
         duration = lesson.duration_minutes or default_duration
         tg = _telegram_group_for_lesson(db, lesson)
@@ -361,6 +362,35 @@ def list_calendar_lessons(
                 "telegram_group_id": tg.id if tg else None,
                 "telegram_group_name": tg.name if tg else "",
             })
+
+        # Якщо для групи є кешовані реальні слоти з Logika — показуємо саме їх у календарі
+        cached_slots = _logika_slots_for_lesson(db, lesson)
+        if cached_slots:
+            for slot in cached_slots:
+                s_dt = _parse_iso_datetime(slot.start_at)
+                if not s_dt or not (start <= s_dt.date() < end):
+                    continue
+                e_dt = _parse_iso_datetime(slot.end_at) or (s_dt + timedelta(minutes=slot.duration_minutes or duration))
+                items.append({
+                    "id": f"logika-lesson:{lesson.id}:{slot.logika_schedule_id}",
+                    "lesson_id": lesson.id,
+                    "kind": "logika_lesson",
+                    "title": lesson.group_name or "Урок",
+                    "group_name": lesson.group_name or "",
+                    "course": lesson.course or "",
+                    "lesson_code": slot.lesson_code or lesson.lesson_code or "",
+                    "lesson_title": slot.lesson_title or lesson.lesson_title or lesson.topic or "",
+                    "date": s_dt.date().isoformat(),
+                    "time": s_dt.strftime("%H:%M"),
+                    "end_time": e_dt.strftime("%H:%M"),
+                    "start": s_dt.isoformat(),
+                    "end": e_dt.isoformat(),
+                    "is_postponed": False,
+                    "is_paused": bool(lesson.is_paused),
+                    "telegram_group_id": tg.id if tg else None,
+                    "telegram_group_name": tg.name if tg else "",
+                })
+            continue
 
         day_key = _normalize_day(lesson.day or "")
         weekday = WEEKDAY_MAP.get(day_key)

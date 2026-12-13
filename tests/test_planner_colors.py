@@ -24,7 +24,7 @@ class PlannerColorTests(PlannerFixture):
         return calendar, self.db.query(PlannerItem).one()
 
     def test_ui_palette_matches_google_ids(self):
-        source = (Path(__file__).resolve().parents[1] / 'frontend/src/components/PlannerEventMenu.jsx').read_text(encoding='utf-8')
+        source = (Path(__file__).resolve().parents[1] / 'frontend/src/utils/plannerValues.js').read_text(encoding='utf-8')
         self.assertEqual(set(re.findall(r"'(#[a-f0-9]{6})'", source)), set(EVENT_COLORS.values()))
         for key, color in EVENT_COLORS.items():
             self.assertEqual(google_color_id(color.upper()), key)

@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.23",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.23/SchoolManager_Setup.exe",
+  "changelog": "• Реальні дати уроків із Logika: звіти, «Уроки сьогодні», віджети та автоперевірка тепер синхронізують точні дати занять із платформи (підтримка 2+ уроків на тиждень, відпрацювань і канікул) + щоденна тиха автосинхронізація дат.\n• Кнопка «Хто відсутній» на Головній: в один клік перевіряє, хто ще не зайшов на поточний урок у Logika, формує «Зараз відсутні: …» і одразу копіює текст для менеджера.\n• Віджети Windows: більше не блокують вимкнення/перезавантаження ПК, зберігають стан після перезапуску Windows і суттєво зменшено навантаження на процесор і пам'ять.\n• Стабільність у фоні: зупинено зайві фонові опитування у треї, вимкнено зайвий access-лог сервера та додано busy_timeout для SQLite.",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.23/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.23/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}

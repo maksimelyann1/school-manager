@@ -5,10 +5,16 @@ export function startStartupStatusPolling({ read, onProgress, onUnavailable, onS
     let currentRequest
     let refreshRequested = false
     let failures = 0
+    let finishedOnce = false
     const previousStates = new Map()
 
     const poll = async () => {
         if (stopped) return
+        if (finishedOnce && documentObject.hidden) {
+            windowObject.clearTimeout(timer)
+            timer = windowObject.setTimeout(poll, 15000)
+            return
+        }
         if (currentRequest) {
             refreshRequested = true
             return
@@ -31,7 +37,10 @@ export function startStartupStatusPolling({ read, onProgress, onUnavailable, onS
                 if (step.state === 'done' && previousStates.get(key) !== 'done') onServiceDone(key)
                 previousStates.set(key, step.state)
             }
-            if (data.finished) delay = 15000
+            if (data.finished) {
+                finishedOnce = true
+                delay = 15000
+            }
         } catch {
             if (!stopped && ++failures >= 3) onUnavailable(true)
         } finally {

@@ -689,18 +689,18 @@ def _exit_after_backend_shutdown(timeout: float = 8.0):
     os._exit(0)
 
 
-def _start_exit_worker():
+def _start_exit_worker(timeout: float = 8.0):
     _window_size_store.flush()
     if _exit_worker_started.is_set():
         return
     _exit_worker_started.set()
-    threading.Thread(target=_exit_after_backend_shutdown, daemon=False).start()
+    threading.Thread(target=_exit_after_backend_shutdown, args=(timeout,), daemon=False).start()
 
 
-def _quit_application(icon: pystray.Icon | None = None):
+def _quit_application(icon: pystray.Icon | None = None, *, fast_exit: bool = False):
     global _window, _splash_window, _allow_window_close
 
-    log_launcher("Launcher quit requested")
+    log_launcher("Launcher fast quit requested (OS shutdown)" if fast_exit else "Launcher quit requested")
     _allow_window_close = True
     _request_backend_shutdown()
 
@@ -718,7 +718,17 @@ def _quit_application(icon: pystray.Icon | None = None):
     if target:
         _destroy_window_safely(target)
 
-    _start_exit_worker()
+    _start_exit_worker(timeout=1.5 if fast_exit else 8.0)
+
+
+def _on_windows_session_ending(*_args):
+    """Миттєво й безпечно завершує програму при вимкненні чи перезавантаженні Windows."""
+    global _allow_window_close
+    _allow_window_close = True
+    if _widget_manager:
+        _widget_manager.begin_system_shutdown()
+    if not _shutdown_requested.is_set():
+        threading.Thread(target=lambda: _quit_application(fast_exit=True), daemon=True).start()
 
 
 class SplashApi:
@@ -759,7 +769,13 @@ def _get_widget_manager():
     with _widget_manager_lock:
         if _widget_manager is None:
             from desktop_widgets import WidgetManager
-            _widget_manager = WidgetManager(os.path.join(APP_DATA_DIR, 'desktop', 'widgets.json'), _open_widget_target, _log_widget_error, _app_url or 'http://127.0.0.1:8001')
+            _widget_manager = WidgetManager(
+                os.path.join(APP_DATA_DIR, 'desktop', 'widgets.json'),
+                _open_widget_target,
+                _log_widget_error,
+                _app_url or 'http://127.0.0.1:8001',
+                on_system_shutdown=_on_windows_session_ending,
+            )
         return _widget_manager
 
 
@@ -1022,7 +1038,8 @@ def run_backend():
             app,
             host="127.0.0.1",
             port=8001,
-            log_level="info",
+            log_level="warning",
+            access_log=False,
             loop="asyncio",
         )
         server = uvicorn.Server(config)
@@ -1147,6 +1164,8 @@ def on_closing():
         _on_main_window_resized(0, 0)
     _window_size_store.flush()
     if _allow_window_close or not _tray_ready.is_set():
+        if _widget_manager:
+            _widget_manager.begin_system_shutdown()
         _request_backend_shutdown()
         _start_exit_worker()
         return True
@@ -1419,12 +1438,27 @@ def main():
         start_macos_tray_detached()
     else:
         threading.Thread(target=run_tray, daemon=True).start()
+    session_ending_registered = False
+    if sys.platform == "win32":
+        try:
+            from Microsoft.Win32 import SystemEvents
+            SystemEvents.SessionEnding += _on_windows_session_ending
+            session_ending_registered = True
+        except Exception as error:
+            log_launcher(f"SessionEnding hook skipped: {error}")
+
     start_kwargs = {"debug": False}
     if sys.platform == "win32":
         start_kwargs["gui"] = "edgechromium"
     try:
         webview.start(_startup_flow, args=(start_in_tray,), **start_kwargs)
     finally:
+        if session_ending_registered:
+            try:
+                from Microsoft.Win32 import SystemEvents
+                SystemEvents.SessionEnding -= _on_windows_session_ending
+            except Exception:
+                pass
         if _widget_manager:
             _widget_manager.shutdown()
         if _activation_server:

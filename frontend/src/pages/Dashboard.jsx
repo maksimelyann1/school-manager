@@ -20,6 +20,10 @@ export default function Dashboard() {
     const [editingMakeupLessonId, setEditingMakeupLessonId] = useState(null);
     const [makeupInputValue, setMakeupInputValue] = useState('');
     const [savingMakeup, setSavingMakeup] = useState(false);
+    // Оперативна перевірка, хто з учнів зараз відсутній на поточному уроці
+    const [liveAbsentLoadingId, setLiveAbsentLoadingId] = useState(null);
+    const [liveAbsentData, setLiveAbsentData] = useState(null);
+    const [liveAbsentText, setLiveAbsentText] = useState('');
     const [clockTick, setClockTick] = useState(() => Date.now());
 
     // Стан системи оновлень
@@ -129,16 +133,89 @@ export default function Dashboard() {
     useEffect(() => {
         fetchStats();
         fetchVersion();
-        const interval = setInterval(fetchStats, 30000);
-        const tickInterval = setInterval(() => setClockTick(Date.now()), 30000);
+        const refreshIfVisible = () => {
+            if (!document.hidden) {
+                fetchStats();
+                setClockTick(Date.now());
+            }
+        };
+        const interval = setInterval(refreshIfVisible, 30000);
+        const onVisibilityChange = () => {
+            if (!document.hidden) refreshIfVisible();
+        };
         window.addEventListener('startup-sync-complete', fetchStats);
+        document.addEventListener('visibilitychange', onVisibilityChange);
         return () => {
             window.removeEventListener('startup-sync-complete', fetchStats);
+            document.removeEventListener('visibilitychange', onVisibilityChange);
             clearInterval(interval);
-            clearInterval(tickInterval);
             if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
         };
     }, []);
+
+    // Копіювання тексту в буфер обміну з надійним fallback для WebView2
+    const copyTextToClipboard = async (text) => {
+        if (!text) return false;
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch (_) {
+            // Використаємо резервний спосіб нижче
+        }
+        try {
+            const area = document.createElement('textarea');
+            area.value = text;
+            area.style.position = 'fixed';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.select();
+            const ok = document.execCommand('copy');
+            document.body.removeChild(area);
+            return ok;
+        } catch (_) {
+            return false;
+        }
+    };
+
+    // Оперативна перевірка, хто з учнів зараз відсутній на поточному уроці в Logika
+    const checkLiveAbsents = async (lesson) => {
+        if (!lesson?.lesson_id || liveAbsentLoadingId !== null) return;
+        setLiveAbsentLoadingId(lesson.lesson_id);
+        try {
+            const params = lesson.lesson_run_date
+                ? `?lesson_date=${encodeURIComponent(lesson.lesson_run_date)}`
+                : '';
+            const response = await fetch(`${API_URL}/logika/live-absents/${lesson.lesson_id}${params}`, {
+                method: 'POST',
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error(data.detail || 'Не вдалося перевірити відсутніх у Logika');
+            }
+            setLiveAbsentData(data);
+            setLiveAbsentText(data.message || '');
+            if (data.all_present) {
+                showToast({
+                    type: 'success',
+                    text: `Усі учні присутні на уроці (${data.present_count}/${data.total_count})`,
+                });
+            } else if (data.message) {
+                const copied = await copyTextToClipboard(data.message);
+                showToast({
+                    type: 'success',
+                    text: copied
+                        ? `Скопійовано (${data.absent_count} відсутніх) — можна вставляти менеджеру`
+                        : `Знайдено відсутніх: ${data.absent_count}`,
+                });
+            }
+        } catch (error) {
+            showToast({ type: 'error', text: error.message || 'Помилка перевірки відвідуваності Logika' });
+        } finally {
+            setLiveAbsentLoadingId(null);
+        }
+    };
 
     // Збереження додаткових учнів на відпрацювання прямо з картки сьогоднішнього уроку
     const saveTodayLessonMakeup = async (lesson, nextValue) => {
@@ -433,10 +510,23 @@ export default function Dashboard() {
                                     <span className="dashboard-today-count">{todayLessons.length}</span>
                                 )}
                                 {activeLesson ? (
-                                    <span className="dashboard-today-live-pill live">
-                                        <span className="broadcast-pill-dot" aria-hidden="true" />
-                                        Зараз триває: {activeLesson.group_name} (до {activeLesson.end_time})
-                                    </span>
+                                    <>
+                                        <span className="dashboard-today-live-pill live">
+                                            <span className="broadcast-pill-dot" aria-hidden="true" />
+                                            Зараз триває: {activeLesson.group_name} (до {activeLesson.end_time})
+                                        </span>
+                                        {activeLesson.has_logika && (
+                                            <button
+                                                type="button"
+                                                className="btn btn-sm dashboard-live-absents-btn"
+                                                onClick={() => checkLiveAbsents(activeLesson)}
+                                                disabled={liveAbsentLoadingId !== null}
+                                                title="Перевірити в Logika, хто ще не зайшов на поточний урок, і скопіювати повідомлення менеджеру"
+                                            >
+                                                {liveAbsentLoadingId === activeLesson.lesson_id ? 'Перевіряю…' : '👥 Хто відсутній'}
+                                            </button>
+                                        )}
+                                    </>
                                 ) : nextLesson ? (
                                     <span className="dashboard-today-live-pill next">
                                         Наступний {formatLiveCountdown(nextLesson.start_at)} · о {nextLesson.start_time}
@@ -509,6 +599,17 @@ export default function Dashboard() {
                                                 </div>
 
                                                 <div className="dashboard-today-actions">
+                                                    {lesson.has_logika && (
+                                                        <button
+                                                            type="button"
+                                                            className={`btn btn-sm ${liveAbsentData?.lesson_id === lesson.lesson_id ? 'dashboard-live-absents-btn' : 'btn-secondary'}`}
+                                                            onClick={() => checkLiveAbsents(lesson)}
+                                                            disabled={liveAbsentLoadingId !== null}
+                                                            title="Перевірити зараз у Logika, хто відсутній на цьому уроці, і скопіювати список менеджеру"
+                                                        >
+                                                            {liveAbsentLoadingId === lesson.lesson_id ? 'Перевіряю…' : '👥 Відсутні'}
+                                                        </button>
+                                                    )}
                                                     {!lesson.report_sent && (
                                                         <button
                                                             type="button"
@@ -588,6 +689,63 @@ export default function Dashboard() {
                                                     >
                                                         Скасувати
                                                     </button>
+                                                </div>
+                                            )}
+
+                                            {liveAbsentData?.lesson_id === lesson.lesson_id && (
+                                                <div className={`dashboard-live-absents-panel ${liveAbsentData.all_present ? 'all-present' : ''}`}>
+                                                    <div className="dashboard-live-absents-head">
+                                                        <span className="dashboard-live-absents-summary">
+                                                            {liveAbsentData.all_present
+                                                                ? `✓ Усі учні присутні (${liveAbsentData.present_count} з ${liveAbsentData.total_count})`
+                                                                : `Присутні: ${liveAbsentData.present_count} з ${liveAbsentData.total_count} · Відсутні: ${liveAbsentData.absent_count}`}
+                                                        </span>
+                                                        <div className="dashboard-live-absents-head-actions">
+                                                            <button
+                                                                type="button"
+                                                                className="btn btn-sm btn-secondary"
+                                                                onClick={() => checkLiveAbsents(lesson)}
+                                                                disabled={liveAbsentLoadingId !== null}
+                                                                title="Перевірити ще раз у Logika"
+                                                            >
+                                                                {liveAbsentLoadingId === lesson.lesson_id ? '…' : '🔄 Оновити'}
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                className="btn btn-sm btn-secondary"
+                                                                onClick={() => {
+                                                                    setLiveAbsentData(null);
+                                                                    setLiveAbsentText('');
+                                                                }}
+                                                                title="Закрити"
+                                                            >
+                                                                ✕
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                    {!liveAbsentData.all_present && (
+                                                        <div className="dashboard-live-absents-body">
+                                                            <input
+                                                                type="text"
+                                                                className="form-input"
+                                                                value={liveAbsentText}
+                                                                onChange={(event) => setLiveAbsentText(event.target.value)}
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                className="btn btn-primary btn-sm"
+                                                                onClick={async () => {
+                                                                    const ok = await copyTextToClipboard(liveAbsentText);
+                                                                    showToast({
+                                                                        type: ok ? 'success' : 'error',
+                                                                        text: ok ? 'Повідомлення скопійовано в буфер обміну' : 'Не вдалося скопіювати текст',
+                                                                    });
+                                                                }}
+                                                            >
+                                                                📋 Скопіювати
+                                                            </button>
+                                                        </div>
+                                                    )}
                                                 </div>
                                             )}
                                         </div>

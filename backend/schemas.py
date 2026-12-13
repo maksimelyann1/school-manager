@@ -260,6 +260,7 @@ class TodayLessonItem(BaseModel):
     mapping_ready: bool = False
     lesson_run_date: str = ""
     extra_makeup_students: Optional[str] = ""
+    has_logika: bool = False
 
 class NextAutoReportItem(BaseModel):
     lesson_id: int

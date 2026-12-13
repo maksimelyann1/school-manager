@@ -330,5 +330,35 @@ class WidgetPersistenceTests(unittest.TestCase):
             form.HandleCreated.emit(form)
         self.assertEqual(self.logs, ['Віджети: стиль вікна, OSError'] * 2)
 
+    def test_windows_shutdown_preserves_widget_visibility_and_notifies_app(self):
+        """При вимкненні Windows закриття вікна віджета не повинно записувати visible=False у widgets.json."""
+        shutdown_called = []
+        manager = WidgetManager(
+            self.path,
+            lambda *_: True,
+            self.logs.append,
+            on_system_shutdown=lambda: shutdown_called.append(True),
+        )
+        manager._show = lambda widget: None
+        widget = manager.create('calendar')['widgets'][0]
+        window = object()
+        form = native_form()
+        form.FormClosing = NativeEvent()
+        manager.windows[widget['id']] = window
+        manager._native = lambda w, action: action(form)
+        with patch('desktop_widgets._set_widget_window_style'), patch('desktop_widgets._extend_widget_frame'):
+            manager._prepare_native(widget['id'], window)
+
+        # Імітуємо WindowsShutDown -> FormClosing -> подальше _closed
+        for handler in list(form.FormClosing.handlers):
+            handler(form, SimpleNamespace(CloseReason='WindowsShutDown'))
+        manager._closed(widget['id'], window)
+
+        self.assertEqual(shutdown_called, [True])
+        self.assertTrue(manager.stopping)
+        # У збереженому файлі widgets.json віджет залишився visible=True!
+        reloaded = self.manager()
+        self.assertTrue(reloaded.widgets[0]['visible'])
+
 
 if __name__ == '__main__': unittest.main()

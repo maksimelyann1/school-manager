@@ -44,6 +44,87 @@ def absent_student_names(records):
             if (name := str(record["studentId"].get("value") or "").strip())]
 
 
+def _member_display_name(member: dict) -> str:
+    """Повертає читабельне ім'я учня зі складу групи Logika."""
+    for key in ("fullName", "studentName", "name"):
+        val = str(member.get(key) or "").strip()
+        if val:
+            return val
+    last_name = str(member.get("lastName") or "").strip()
+    first_name = str(member.get("firstName") or "").strip()
+    combined = " ".join(part for part in (last_name, first_name) if part).strip()
+    if combined:
+        return combined
+    student = member.get("student")
+    if isinstance(student, dict):
+        for key in ("fullName", "name"):
+            val = str(student.get(key) or "").strip()
+            if val:
+                return val
+        s_last = str(student.get("lastName") or "").strip()
+        s_first = str(student.get("firstName") or "").strip()
+        return " ".join(part for part in (s_last, s_first) if part).strip()
+    return ""
+
+
+def live_lesson_attendance(records, members, group_id, lesson_date):
+    """Оперативно визначає присутніх і відсутніх прямо під час поточного уроку."""
+    if not isinstance(members, list):
+        raise ValueError("Logika повернула некоректний склад групи")
+    included_order: list[str] = []
+    member_names: dict[str, str] = {}
+    excluded_count = 0
+    seen: set[str] = set()
+    for member in members:
+        if not isinstance(member, dict) or str(member.get('groupId')) != str(group_id) or not member.get('studentId'):
+            raise ValueError("Не вдалося перевірити склад потрібної групи Logika")
+        identity = str(member['studentId'])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        value = member.get('status')
+        if not isinstance(value, dict):
+            raise ValueError("Не вдалося визначити статус учня в групі Logika")
+        state = str(value.get('status') or '').upper()
+        if state not in {'ACTIVE', 'EXPELLED', 'TRANSFERRED', 'DIDNT_BUY', 'GRADUATE'}:
+            raise ValueError("У Logika невідомий статус учня в групі")
+        changed = value.get('statusUpdateDate')
+        try:
+            exit_date = datetime.fromisoformat(changed.replace('Z', '+00:00')).date() if changed else None
+        except (ValueError, AttributeError):
+            raise ValueError("У Logika некоректна дата зміни статусу учня")
+        inactive = state != 'ACTIVE' and (exit_date is None or exit_date <= lesson_date)
+        if inactive:
+            excluded_count += 1
+        else:
+            included_order.append(identity)
+            member_names[identity] = _member_display_name(member)
+
+    record_by_student = {str(record['studentId']['key']): record for record in records}
+    present: list[str] = []
+    absent: list[str] = []
+    for identity in included_order:
+        record = record_by_student.get(identity)
+        name = ""
+        if record:
+            name = str(record['studentId'].get('value') or "").strip()
+        if not name:
+            name = member_names.get(identity, "")
+        if not name:
+            continue
+        if record and record.get("state") == "PRESENT":
+            present.append(name)
+        else:
+            absent.append(name)
+
+    return {
+        "total": len(present) + len(absent),
+        "present": present,
+        "absent": absent,
+        "excluded_count": excluded_count,
+    }
+
+
 def group_lesson_attendance(records, members, group_id, lesson_date):
     """Exclude inactive group memberships, retaining attendance before their exit date."""
     if not isinstance(members, list):
@@ -476,3 +557,12 @@ class LogikaClient:
         records, _ = group_lesson_attendance(self.get_attendance(schedule_id),
             self.get_group_students(group_id), group_id, lesson_date)
         return absent_student_names(records)
+
+    def get_live_attendance(self, schedule_id: int, *, group_id: int, lesson_date) -> Dict[str, Any]:
+        """Оперативна перевірка присутніх і відсутніх під час поточного уроку."""
+        return live_lesson_attendance(
+            self.get_attendance(schedule_id),
+            self.get_group_students(group_id),
+            group_id,
+            lesson_date,
+        )

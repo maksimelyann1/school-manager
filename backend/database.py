@@ -19,16 +19,17 @@ SQLALCHEMY_DATABASE_URL = f"sqlite:///{db_path}"
 
 # Створюємо двигун бази даних
 engine = create_engine(
-    SQLALCHEMY_DATABASE_URL, 
-    connect_args={"check_same_thread": False}  # Для SQLite
+    SQLALCHEMY_DATABASE_URL,
+    connect_args={"check_same_thread": False, "timeout": 15}  # Для SQLite у багатопотоковому фоновому режимі
 )
 
-# Вмикаємо WAL mode для запобігання помилкам "database is locked"
+# Вмикаємо WAL mode і busy_timeout для запобігання помилкам "database is locked"
 @event.listens_for(engine, "connect")
 def set_sqlite_pragma(dbapi_connection, connection_record):
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA busy_timeout=15000")
     cursor.close()
 
 # Сесія для роботи з БД

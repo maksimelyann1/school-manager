@@ -1,5 +1,6 @@
 import re
 import asyncio
+import time as time_module
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 import httpx
@@ -16,6 +17,7 @@ from models import (
     ParentReportCourseLesson,
     ParentReportGroupMap,
     ParentReportLesson,
+    ParentReportLogikaSlot,
 )
 from logika_client import (
     LOGIKA_RECONNECT_MESSAGE,
@@ -37,6 +39,11 @@ _sync_lock = asyncio.Lock()
 _SESSION_CHECK_SECONDS = 30
 _SESSION_RETRY_SECONDS = 60
 _LEGACY_SESSION_PROBE_SECONDS = 5 * 60
+_DAILY_SCHEDULE_SYNC_INTERVAL_SECONDS = 12 * 3600
+_DAILY_SCHEDULE_SYNC_RETRY_SECONDS = 30 * 60
+_LOGIKA_SLOT_PAST_DAYS = 14
+_LOGIKA_SLOT_FUTURE_DAYS = 60
+_last_daily_sync_attempt_monotonic = 0.0
 
 UKR_DAYS = {0: "Пн", 1: "Вт", 2: "Ср", 3: "Чт", 4: "Пт", 5: "Сб", 6: "Нд"}
 
@@ -137,6 +144,50 @@ async def maintain_session() -> float:
                 return _SESSION_CHECK_SECONDS if client.access_expiry() else _LEGACY_SESSION_PROBE_SECONDS
 
 
+async def maybe_sync_schedule_daily() -> bool:
+    """Періодично (щонайменше раз на добу) оновлює реальні дати уроків із Logika без входу в браузер."""
+    global _last_daily_sync_attempt_monotonic
+    from routers.parents_report import KYIV_TZ, _parse_iso_datetime
+
+    now_mono = time_module.monotonic()
+    if _last_daily_sync_attempt_monotonic and (now_mono - _last_daily_sync_attempt_monotonic) < _DAILY_SCHEDULE_SYNC_RETRY_SECONDS:
+        return False
+
+    with SessionLocal() as db:
+        settings = db.query(LogikaSettings).first()
+        if not settings or not settings.auto_sync_enabled:
+            return False
+        if not all((settings.login, settings.password, settings.access_token)):
+            return False
+
+        now_kyiv = datetime.now(KYIV_TZ)
+        last_sync_dt = _parse_iso_datetime(settings.last_sync_at) if settings.last_sync_at else None
+        needs_sync = (
+            last_sync_dt is None
+            or last_sync_dt.date() < now_kyiv.date()
+            or (now_kyiv - last_sync_dt).total_seconds() >= _DAILY_SCHEDULE_SYNC_INTERVAL_SECONDS
+        )
+        if not needs_sync:
+            return False
+
+        # Не синхронізуємо під час активного або найближчого уроку, щоб не створювати зайвих запитів
+        if find_active_or_imminent_lesson(db) is not None:
+            return False
+
+        _last_daily_sync_attempt_monotonic = now_mono
+        try:
+            await sync_schedule(db=db)
+            log_event("INFO", "Logika", "Щоденна автосинхронізація розкладу (дат) Logika завершена")
+            return True
+        except HTTPException as error:
+            if error.status_code != 401:
+                log_event("WARNING", "Logika", f"Щоденна синхронізація розкладу не вдалася: {error.detail}")
+            return False
+        except Exception as error:
+            log_event("WARNING", "Logika", f"Щоденна синхронізація розкладу не вдалася ({type(error).__name__})")
+            return False
+
+
 async def maintain_session_periodically():
     while True:
         try:
@@ -144,6 +195,10 @@ async def maintain_session_periodically():
         except Exception as error:
             log_event("WARNING", "Logika", f"Перевірку сесії буде повторено ({type(error).__name__})")
             delay = _SESSION_RETRY_SECONDS
+        try:
+            await maybe_sync_schedule_daily()
+        except Exception as error:
+            log_event("WARNING", "Logika", f"Перевірку щоденної синхронізації буде повторено ({type(error).__name__})")
         await asyncio.sleep(delay)
 
 
@@ -389,6 +444,76 @@ def _disconnect_logika(db: Session):
     return {"success": True, "message": "Акаунт Logika відключено"}
 
 
+def save_group_logika_slots(
+    db: Session,
+    lesson: ParentReportLesson,
+    dated_lessons: list[tuple[dict[str, Any], datetime]],
+    *,
+    today=None,
+) -> int:
+    """Зберігає актуальні дати занять групи з платформи Logika у вікні [-14..+60] днів."""
+    from routers.parents_report import KYIV_TZ, _parse_iso_datetime
+
+    if not lesson or not lesson.id or not lesson.logika_group_id:
+        return 0
+
+    base_today = today or datetime.now(KYIV_TZ).date()
+    window_start = base_today - timedelta(days=_LOGIKA_SLOT_PAST_DAYS)
+    window_end = base_today + timedelta(days=_LOGIKA_SLOT_FUTURE_DAYS)
+    synced_now = datetime.now().isoformat()
+
+    existing_slots = db.query(ParentReportLogikaSlot).filter(
+        ParentReportLogikaSlot.lesson_id == lesson.id
+    ).all()
+    for existing_slot in existing_slots:
+        db.delete(existing_slot)
+    db.flush()
+
+    seen_schedule_ids: set[int] = set()
+    saved_count = 0
+    for item, raw_start in dated_lessons:
+        start_dt = raw_start.astimezone(KYIV_TZ) if raw_start.tzinfo else raw_start.replace(tzinfo=KYIV_TZ)
+        slot_date = start_dt.date()
+        if slot_date < window_start or slot_date > window_end:
+            continue
+        try:
+            schedule_id = int(item.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if schedule_id in seen_schedule_ids:
+            continue
+        seen_schedule_ids.add(schedule_id)
+
+        raw_duration = item.get("duration")
+        duration_sec = int(raw_duration) if isinstance(raw_duration, (int, float)) and raw_duration > 0 else (lesson.duration_minutes or 90) * 60
+        raw_end = _parse_iso_datetime(item.get("end"))
+        if raw_end:
+            end_dt = raw_end.astimezone(KYIV_TZ) if raw_end.tzinfo else raw_end.replace(tzinfo=KYIV_TZ)
+            if end_dt <= start_dt:
+                end_dt = start_dt + timedelta(seconds=duration_sec)
+        else:
+            end_dt = start_dt + timedelta(seconds=duration_sec)
+        duration_min = max(15, int(round((end_dt - start_dt).total_seconds() / 60)))
+
+        raw_title = (item.get("lesson", {}).get("value") or "").strip()
+        code = _extract_lesson_code(raw_title)
+
+        db.add(ParentReportLogikaSlot(
+            lesson_id=lesson.id,
+            logika_group_id=int(lesson.logika_group_id),
+            logika_schedule_id=schedule_id,
+            lesson_date=slot_date.isoformat(),
+            start_at=start_dt.isoformat(),
+            end_at=end_dt.isoformat(),
+            duration_minutes=duration_min,
+            lesson_code=code,
+            lesson_title=raw_title,
+            synced_at=synced_now,
+        ))
+        saved_count += 1
+    return saved_count
+
+
 @router.post("/sync-schedule")
 async def sync_schedule(db: Session = Depends(get_db)):
     async with _sync_lock, credential_lock:
@@ -536,6 +661,7 @@ async def _sync_schedule(db: Session):
                         existing.telegram_group_id = legacy.telegram_group_id
 
                 # НЕ ЧІПАЄМО: existing.telegram_group_id, existing.course, existing.last_report_date!
+                save_group_logika_slots(db, existing, dated_lessons, today=today)
                 updated_count += 1
             else:
                 # Створюємо новий рядок ТІЛЬКИ якщо для цієї групи ще немає жодного запису
@@ -561,6 +687,8 @@ async def _sync_schedule(db: Session):
                     imported_at=datetime.now().isoformat(),
                 )
                 db.add(new_lesson)
+                db.flush()
+                save_group_logika_slots(db, new_lesson, dated_lessons, today=today)
                 synced_count += 1
 
         # ЖОДНИХ видалень існуючих рядків розкладу!
@@ -601,16 +729,20 @@ async def _sync_schedule(db: Session):
         raise HTTPException(status_code=500, detail=f"Помилка синхронізації розкладу: {err_msg}")
 
 @router.post("/fetch-absents/{lesson_id}")
-async def fetch_absents_for_lesson(lesson_id: int, db: Session = Depends(get_db)):
+async def fetch_absents_for_lesson(
+    lesson_id: int,
+    db: Session = Depends(get_db),
+    lesson_date: Optional[str] = None,
+):
     async with _sync_lock, credential_lock:
-        return await _fetch_absents_for_lesson(lesson_id, db)
+        return await _fetch_absents_for_lesson(lesson_id, db, lesson_date=lesson_date)
 
 
-async def _fetch_absents_for_lesson(lesson_id: int, db: Session):
+async def _fetch_absents_for_lesson(lesson_id: int, db: Session, lesson_date: Optional[str] = None):
     lesson = db.query(ParentReportLesson).filter(ParentReportLesson.id == lesson_id).first()
     if not lesson:
         raise HTTPException(status_code=404, detail="Урок не знайдено")
-    if not lesson.logika_schedule_id or not lesson.logika_group_id:
+    if not lesson.logika_group_id or (not lesson.logika_schedule_id and not lesson_date):
         raise HTTPException(status_code=400, detail="Урок не прив'язаний до розкладу Logika")
 
     settings = get_or_create_logika_settings(db)
@@ -621,14 +753,42 @@ async def _fetch_absents_for_lesson(lesson_id: int, db: Session):
     try:
         from routers.parents_report import _parse_iso_datetime
         group_schedule = await session.request(db, client, client.get_group_schedule, lesson.logika_group_id)
-        targets = [item for item in group_schedule
-                   if str(item.get('id')) == str(lesson.logika_schedule_id)
-                   and str((item.get('group') or {}).get('key')) == str(lesson.logika_group_id)]
-        start = _parse_iso_datetime(targets[0].get('start')) if len(targets) == 1 else None
-        if not start:
+
+        # Попутно оновлюємо збережені дати цієї групи з платформи Logika
+        dated_all = []
+        for item in group_schedule:
+            s = _parse_iso_datetime(item.get("start"))
+            st = str(item.get("lessonStatus") or item.get("status") or "").upper()
+            if not s or not item.get("id") or item.get("deleted") or st in {"CANCEL", "CANCELED", "CANCELLED", "DELETED"}:
+                continue
+            if str((item.get("group") or {}).get("key")) != str(lesson.logika_group_id):
+                continue
+            if settings.teacher_id and str((item.get("teacher") or {}).get("key")) != str(settings.teacher_id):
+                continue
+            dated_all.append((item, s))
+        if dated_all:
+            dated_all.sort(key=lambda pair: pair[1])
+            save_group_logika_slots(db, lesson, dated_all)
+
+        target_item = None
+        target_start = None
+        if lesson_date:
+            date_matches = [(item, s) for item, s in dated_all if s.date().isoformat() == lesson_date]
+            if len(date_matches) == 1:
+                target_item, target_start = date_matches[0]
+        if target_item is None:
+            targets = [item for item in group_schedule
+                       if str(item.get('id')) == str(lesson.logika_schedule_id)
+                       and str((item.get('group') or {}).get('key')) == str(lesson.logika_group_id)]
+            if len(targets) == 1:
+                target_item = targets[0]
+                target_start = _parse_iso_datetime(target_item.get('start'))
+
+        if not target_item or not target_start:
             raise ValueError('Не вдалося визначити дату заняття для перевірки складу групи')
-        absents = await session.request(db, client, client.get_absent_students, lesson.logika_schedule_id,
-            group_id=lesson.logika_group_id, lesson_date=start.date())
+        target_schedule_id = target_item.get('id')
+        absents = await session.request(db, client, client.get_absent_students, target_schedule_id,
+            group_id=lesson.logika_group_id, lesson_date=target_start.date())
         session.save(db, client)
         absents_str = ", ".join(absents)
         lesson.absents = absents_str
@@ -648,3 +808,111 @@ async def _fetch_absents_for_lesson(lesson_id: int, db: Session):
         session.note_failure(db)
         log_event("ERROR", "Logika", f"Помилка отримання відсутніх для уроку {lesson_id}: {e}")
         raise HTTPException(status_code=500, detail=f"Помилка журналу Logika: {e}")
+
+
+@router.post("/live-absents/{lesson_id}")
+async def fetch_live_absents_for_lesson(
+    lesson_id: int,
+    db: Session = Depends(get_db),
+    lesson_date: Optional[str] = None,
+):
+    """Оперативно перевіряє, хто з учнів зараз відсутній на поточному уроці (без зміни бази для автозвітів)."""
+    async with _sync_lock, credential_lock:
+        return await _fetch_live_absents_for_lesson(lesson_id, db, lesson_date=lesson_date)
+
+
+async def _fetch_live_absents_for_lesson(lesson_id: int, db: Session, lesson_date: Optional[str] = None):
+    lesson = db.query(ParentReportLesson).filter(ParentReportLesson.id == lesson_id).first()
+    if not lesson:
+        raise HTTPException(status_code=404, detail="Урок не знайдено")
+    if not lesson.logika_group_id:
+        raise HTTPException(status_code=400, detail="Урок не прив'язаний до групи Logika")
+
+    settings = get_or_create_logika_settings(db)
+    db.refresh(settings)
+    client = get_authenticated_client(settings)
+    session = LogikaSession(settings)
+
+    try:
+        from routers.parents_report import KYIV_TZ, _parse_iso_datetime
+        group_schedule = await session.request(db, client, client.get_group_schedule, lesson.logika_group_id)
+
+        dated_all = []
+        for item in group_schedule:
+            s = _parse_iso_datetime(item.get("start"))
+            st = str(item.get("lessonStatus") or item.get("status") or "").upper()
+            if not s or not item.get("id") or item.get("deleted") or st in {"CANCEL", "CANCELED", "CANCELLED", "DELETED"}:
+                continue
+            if str((item.get("group") or {}).get("key")) != str(lesson.logika_group_id):
+                continue
+            if settings.teacher_id and str((item.get("teacher") or {}).get("key")) != str(settings.teacher_id):
+                continue
+            dated_all.append((item, s))
+        if dated_all:
+            dated_all.sort(key=lambda pair: pair[1])
+            save_group_logika_slots(db, lesson, dated_all)
+
+        requested_date = lesson_date or datetime.now(KYIV_TZ).date().isoformat()
+        target_item = None
+        target_start = None
+        date_matches = [(item, s) for item, s in dated_all if s.date().isoformat() == requested_date]
+        if len(date_matches) == 1:
+            target_item, target_start = date_matches[0]
+        elif len(date_matches) > 1:
+            # Якщо в один день два уроки — беремо найближчий до поточного часу
+            now_kyiv = datetime.now(KYIV_TZ)
+            target_item, target_start = min(
+                date_matches,
+                key=lambda pair: abs((pair[1].astimezone(KYIV_TZ) - now_kyiv).total_seconds()),
+            )
+
+        if target_item is None and lesson.logika_schedule_id:
+            targets = [
+                item for item in group_schedule
+                if str(item.get("id")) == str(lesson.logika_schedule_id)
+                and str((item.get("group") or {}).get("key")) == str(lesson.logika_group_id)
+            ]
+            if len(targets) == 1:
+                target_item = targets[0]
+                target_start = _parse_iso_datetime(target_item.get("start"))
+
+        if not target_item or not target_start:
+            raise ValueError("Не вдалося знайти сьогоднішній урок цієї групи на платформі Logika")
+
+        summary = await session.request(
+            db,
+            client,
+            client.get_live_attendance,
+            target_item.get("id"),
+            group_id=lesson.logika_group_id,
+            lesson_date=target_start.date(),
+        )
+        session.save(db, client)
+        db.commit()
+        session.note_success(db)
+
+        absent_list = summary["absent"]
+        present_list = summary["present"]
+        message = f"Зараз відсутні: {', '.join(absent_list)}" if absent_list else ""
+        return {
+            "success": True,
+            "lesson_id": lesson.id,
+            "group_name": lesson.group_name,
+            "lesson_date": target_start.date().isoformat(),
+            "total_count": summary["total"],
+            "present_count": len(present_list),
+            "absent_count": len(absent_list),
+            "present": present_list,
+            "absent": absent_list,
+            "all_present": len(absent_list) == 0,
+            "message": message,
+        }
+    except LogikaSessionExpired as error:
+        db.rollback()
+        raise _reject_session(db, session, client, error) from None
+    except Exception as e:
+        db.rollback()
+        session.save(db, client)
+        session.note_failure(db)
+        log_event("ERROR", "Logika", f"Помилка оперативної перевірки відсутніх для уроку {lesson_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Не вдалося перевірити відсутніх: {e}")

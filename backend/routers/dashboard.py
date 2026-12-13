@@ -20,6 +20,8 @@ from routers.parents_report import (
     _lesson_date_is_closed,
     _blocking_report_run,
     _manual_report_runs,
+    _logika_slots_for_lesson,
+    _slot_to_schedule_context,
 )
 from datetime import time as dt_time, timedelta
 from pyrogram_client import pyrogram_manager
@@ -76,39 +78,67 @@ def _collect_today_lessons(db: Session, p_settings) -> list[dict]:
     for lesson in all_lessons:
         duration = lesson.duration_minutes or default_duration
         postponed_start = _parse_iso_datetime(getattr(lesson, "postponed_start_at", None))
-        is_postponed = False
-        start_dt = None
+        slots = _logika_slots_for_lesson(db, lesson)
+        occurrences: list[tuple[datetime, datetime, bool, str, str]] = []
 
-        if postponed_start:
-            if postponed_start.date() == today:
-                start_dt = postponed_start
-                is_postponed = True
-            elif (getattr(lesson, "postponed_from_date", None) or "").strip() == today_iso:
-                # Урок перенесено із сьогодні на іншу дату — не дублюємо його сьогодні
-                continue
-
-        if start_dt is None:
-            day_key = _normalize_day(lesson.day or "")
-            weekday = WEEKDAY_MAP.get(day_key)
-            if weekday != today.weekday():
-                continue
-            start_time_str = _normalize_time(lesson.start_time or "")
-            try:
-                hour, minute = [int(part) for part in start_time_str.split(":", 1)]
-            except Exception:
-                continue
-            start_dt = datetime.combine(today, dt_time(hour, minute), tzinfo=KYIV_TZ)
-
-        end_dt = start_dt + timedelta(minutes=duration)
-        if now_kyiv < start_dt:
-            status = "upcoming"
-            time_left = _format_lesson_countdown(start_dt, now_kyiv)
-        elif now_kyiv < end_dt:
-            status = "in_progress"
-            time_left = f"до {end_dt.strftime('%H:%M')}"
+        if slots:
+            # Якщо є реальний розклад із Logika — беремо всі сьогоднішні заняття цієї групи з платформи
+            for slot in slots:
+                if slot.lesson_date != today_iso:
+                    continue
+                s_dt = _parse_iso_datetime(slot.start_at)
+                if not s_dt:
+                    continue
+                e_dt = _parse_iso_datetime(slot.end_at) or (s_dt + timedelta(minutes=slot.duration_minutes or duration))
+                occurrences.append((
+                    s_dt,
+                    e_dt,
+                    False,
+                    slot.lesson_code or lesson.lesson_code or "",
+                    slot.lesson_title or lesson.lesson_title or lesson.topic or "",
+                ))
+            if postponed_start and postponed_start.date() == today and not any(o[0] == postponed_start for o in occurrences):
+                occurrences.append((
+                    postponed_start,
+                    postponed_start + timedelta(minutes=duration),
+                    True,
+                    lesson.lesson_code or "",
+                    lesson.lesson_title or lesson.topic or "",
+                ))
         else:
-            status = "finished"
-            time_left = f"завершився о {end_dt.strftime('%H:%M')}"
+            is_postponed = False
+            start_dt = None
+
+            if postponed_start:
+                if postponed_start.date() == today:
+                    start_dt = postponed_start
+                    is_postponed = True
+                elif (getattr(lesson, "postponed_from_date", None) or "").strip() == today_iso:
+                    # Урок перенесено із сьогодні на іншу дату — не дублюємо його сьогодні
+                    continue
+
+            if start_dt is None:
+                day_key = _normalize_day(lesson.day or "")
+                weekday = WEEKDAY_MAP.get(day_key)
+                if weekday != today.weekday():
+                    continue
+                start_time_str = _normalize_time(lesson.start_time or "")
+                try:
+                    hour, minute = [int(part) for part in start_time_str.split(":", 1)]
+                except Exception:
+                    continue
+                start_dt = datetime.combine(today, dt_time(hour, minute), tzinfo=KYIV_TZ)
+
+            occurrences.append((
+                start_dt,
+                start_dt + timedelta(minutes=duration),
+                is_postponed,
+                lesson.lesson_code or "",
+                lesson.lesson_title or lesson.topic or "",
+            ))
+
+        if not occurrences:
+            continue
 
         delivery = _blocking_report_run(db, lesson, today)
         report_sent = bool(
@@ -116,27 +146,39 @@ def _collect_today_lessons(db: Session, p_settings) -> list[dict]:
             or (delivery and delivery.status == "success")
         )
         tg = _telegram_group_for_lesson(db, lesson)
-        items.append({
-            "lesson_id": lesson.id,
-            "group_name": lesson.group_name or "",
-            "course": lesson.course or "",
-            "lesson_code": lesson.lesson_code or "",
-            "lesson_title": lesson.lesson_title or lesson.topic or "",
-            "start_time": start_dt.strftime("%H:%M"),
-            "end_time": end_dt.strftime("%H:%M"),
-            "start_at": start_dt.isoformat(),
-            "end_at": end_dt.isoformat(),
-            "status": status,
-            "time_left": time_left,
-            "is_paused": bool(lesson.is_paused),
-            "is_postponed": is_postponed,
-            "report_sent": report_sent,
-            "telegram_group_id": tg.id if tg else None,
-            "telegram_group_name": tg.name if tg else "",
-            "mapping_ready": bool(tg),
-            "lesson_run_date": today_iso,
-            "extra_makeup_students": _active_extra_makeup_students(lesson, today),
-        })
+        for start_dt, end_dt, is_postponed, occ_code, occ_title in occurrences:
+            if now_kyiv < start_dt:
+                status = "upcoming"
+                time_left = _format_lesson_countdown(start_dt, now_kyiv)
+            elif now_kyiv < end_dt:
+                status = "in_progress"
+                time_left = f"до {end_dt.strftime('%H:%M')}"
+            else:
+                status = "finished"
+                time_left = f"завершився о {end_dt.strftime('%H:%M')}"
+
+            items.append({
+                "lesson_id": lesson.id,
+                "group_name": lesson.group_name or "",
+                "course": lesson.course or "",
+                "lesson_code": occ_code,
+                "lesson_title": occ_title,
+                "start_time": start_dt.strftime("%H:%M"),
+                "end_time": end_dt.strftime("%H:%M"),
+                "start_at": start_dt.isoformat(),
+                "end_at": end_dt.isoformat(),
+                "status": status,
+                "time_left": time_left,
+                "is_paused": bool(lesson.is_paused),
+                "is_postponed": is_postponed,
+                "report_sent": report_sent,
+                "telegram_group_id": tg.id if tg else None,
+                "telegram_group_name": tg.name if tg else "",
+                "mapping_ready": bool(tg),
+                "lesson_run_date": today_iso,
+                "extra_makeup_students": _active_extra_makeup_students(lesson, today),
+                "has_logika": bool(lesson.logika_group_id),
+            })
 
     items.sort(key=lambda entry: entry["start_at"])
     return items
@@ -239,29 +281,52 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         for l in all_lessons:
             if l.is_paused:
                 continue
-            schedule = _lesson_schedule_context(l, p_settings, include_report_delay=True)
-            if not schedule:
-                continue
-            cand_start = schedule["start_dt"]
-            cand_report_time = schedule["available_at"]
-            if schedule["is_postponed"]:
-                if (_lesson_date_is_closed(l, schedule["lesson_date"])
-                        or _blocking_report_run(db, l, schedule["lesson_date"])
-                        or (l.id, schedule["lesson_date"].isoformat()) in manual_dates):
+            cand_start = None
+            cand_report_time = None
+            cand_code = l.lesson_code or ""
+            cand_title = l.lesson_title or ""
+            slots = _logika_slots_for_lesson(db, l)
+            if slots:
+                for slot in slots:
+                    ctx = _slot_to_schedule_context(slot, p_settings, include_report_delay=True)
+                    if not ctx:
+                        continue
+                    if (ctx["available_at"] <= now_kyiv
+                            or _lesson_date_is_closed(l, ctx["lesson_date"])
+                            or _blocking_report_run(db, l, ctx["lesson_date"])
+                            or (l.id, ctx["lesson_date"].isoformat()) in manual_dates):
+                        continue
+                    cand_start = ctx["start_dt"]
+                    cand_report_time = ctx["available_at"]
+                    cand_code = slot.lesson_code or cand_code
+                    cand_title = slot.lesson_title or cand_title
+                    break
+                if not cand_start:
                     continue
             else:
-                while (cand_report_time <= now_kyiv or _lesson_date_is_closed(l, cand_start.date())
-                       or (l.id, cand_start.date().isoformat()) in manual_dates):
-                    cand_report_time += timedelta(days=7)
-                    cand_start += timedelta(days=7)
+                schedule = _lesson_schedule_context(l, p_settings, include_report_delay=True)
+                if not schedule:
+                    continue
+                cand_start = schedule["start_dt"]
+                cand_report_time = schedule["available_at"]
+                if schedule["is_postponed"]:
+                    if (_lesson_date_is_closed(l, schedule["lesson_date"])
+                            or _blocking_report_run(db, l, schedule["lesson_date"])
+                            or (l.id, schedule["lesson_date"].isoformat()) in manual_dates):
+                        continue
+                else:
+                    while (cand_report_time <= now_kyiv or _lesson_date_is_closed(l, cand_start.date())
+                           or (l.id, cand_start.date().isoformat()) in manual_dates):
+                        cand_report_time += timedelta(days=7)
+                        cand_start += timedelta(days=7)
             tg = _telegram_group_for_lesson(db, l)
             upcoming_reports.append({
                 "lesson_id": l.id,
                 "group_name": l.group_name or "",
                 "telegram_group_name": tg.name if tg else "",
                 "mapping_ready": bool(tg),
-                "lesson_title": l.lesson_title or "",
-                "lesson_code": l.lesson_code or "",
+                "lesson_title": cand_title,
+                "lesson_code": cand_code,
                 "lesson_start": cand_start.isoformat(),
                 "report_time": cand_report_time.isoformat(),
                 "time_left": get_time_left_str(cand_report_time),

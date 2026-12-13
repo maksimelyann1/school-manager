@@ -47,7 +47,19 @@ def find_active_or_imminent_lesson(db, now: datetime | None = None, lead_minutes
         duration = lesson.duration_minutes or default_duration
         postponed_start = parents_report._parse_iso_datetime(getattr(lesson, "postponed_start_at", None))
         slots = []
-        if postponed_start:
+        cached_logika_slots = parents_report._logika_slots_for_lesson(db, lesson)
+        if cached_logika_slots:
+            for item_slot in cached_logika_slots:
+                s_dt = parents_report._parse_iso_datetime(item_slot.start_at)
+                if not s_dt:
+                    continue
+                e_dt = parents_report._parse_iso_datetime(item_slot.end_at) or (
+                    s_dt + timedelta(minutes=item_slot.duration_minutes or duration)
+                )
+                slots.append((s_dt, e_dt, s_dt.date()))
+            if postponed_start:
+                slots.append((postponed_start, postponed_start + timedelta(minutes=duration), postponed_start.date()))
+        elif postponed_start:
             slots.append((postponed_start, postponed_start + timedelta(minutes=duration), postponed_start.date()))
         else:
             day = parents_report._normalize_day(lesson.day or "")

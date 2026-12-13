@@ -31,6 +31,7 @@ from models import (
     ParentReportCourseLesson,
     ParentReportGroupMap,
     ParentReportLesson,
+    ParentReportLogikaSlot,
     ParentReportNotification,
     ParentReportRun,
     ParentReportSettings,
@@ -1657,6 +1658,198 @@ def _lesson_date_is_closed(lesson: ParentReportLesson, lesson_date: date) -> boo
     return bool(report_dt and report_dt >= lesson_date)
 
 
+def _logika_slots_for_lesson(db: Session, lesson: ParentReportLesson) -> list[ParentReportLogikaSlot]:
+    """Повертає збережені реальні заняття групи з платформи Logika у хронологічному порядку."""
+    if not lesson or not lesson.id:
+        return []
+    return (
+        db.query(ParentReportLogikaSlot)
+        .filter(ParentReportLogikaSlot.lesson_id == lesson.id)
+        .order_by(ParentReportLogikaSlot.start_at.asc(), ParentReportLogikaSlot.id.asc())
+        .all()
+    )
+
+
+def _find_logika_slot_for_date(
+    db: Session,
+    lesson: ParentReportLesson,
+    target_date: date | None,
+) -> ParentReportLogikaSlot | None:
+    """Шукає слот Logika для конкретної групи й дати."""
+    if not lesson or not lesson.id or target_date is None:
+        return None
+    return (
+        db.query(ParentReportLogikaSlot)
+        .filter(
+            ParentReportLogikaSlot.lesson_id == lesson.id,
+            ParentReportLogikaSlot.lesson_date == target_date.isoformat(),
+        )
+        .order_by(ParentReportLogikaSlot.start_at.asc(), ParentReportLogikaSlot.id.asc())
+        .first()
+    )
+
+
+def _slot_to_schedule_context(
+    slot: ParentReportLogikaSlot,
+    settings: ParentReportSettings,
+    include_report_delay: bool = False,
+    delay_minutes: int | None = None,
+) -> dict[str, Any] | None:
+    """Перетворює реальний слот Logika у стандартний контекст розкладу для перевірки звітів."""
+    start_dt = _parse_iso_datetime(slot.start_at)
+    if not start_dt:
+        return None
+    duration = slot.duration_minutes or settings.default_duration_minutes or DEFAULT_DURATION_MINUTES
+    end_dt = _parse_iso_datetime(slot.end_at) or (start_dt + timedelta(minutes=duration))
+    if end_dt <= start_dt:
+        end_dt = start_dt + timedelta(minutes=duration)
+
+    if delay_minutes is not None:
+        effective_delay = max(0, int(delay_minutes))
+    elif include_report_delay:
+        effective_delay = (
+            settings.report_delay_minutes
+            if settings.report_delay_minutes is not None
+            else DEFAULT_REPORT_DELAY_MINUTES
+        )
+    else:
+        effective_delay = 0
+
+    available_at = end_dt + timedelta(minutes=effective_delay)
+    return {
+        "lesson_date": start_dt.date(),
+        "start_dt": start_dt,
+        "end_dt": end_dt,
+        "available_at": available_at,
+        "duration_minutes": duration,
+        "report_delay_minutes": effective_delay,
+        "is_postponed": False,
+        "postponed_from_date": "",
+        "logika_schedule_id": slot.logika_schedule_id,
+        "from_logika_slot": True,
+    }
+
+
+def _lesson_for_slot(
+    lesson: ParentReportLesson,
+    slot: ParentReportLogikaSlot,
+    db: Session | None = None,
+) -> ParentReportLesson:
+    """Створює тимчасовий знімок уроку для конкретного слота Logika, не змінюючи базовий рядок у БД."""
+    start_dt = _parse_iso_datetime(slot.start_at)
+    saved = ParentReportLesson(id=lesson.id, **{
+        name: getattr(lesson, name) for name in REPORT_SNAPSHOT_FIELDS
+    })
+    saved.absents = lesson.absents or ""
+    saved.extra_makeup_students = getattr(lesson, "extra_makeup_students", None)
+    saved.extra_makeup_lesson_date = getattr(lesson, "extra_makeup_lesson_date", None)
+    saved.logika_schedule_id = slot.logika_schedule_id
+    saved.logika_group_id = slot.logika_group_id or lesson.logika_group_id
+    saved.duration_minutes = slot.duration_minutes or lesson.duration_minutes
+    saved.postponed_start_at = start_dt.isoformat() if start_dt else slot.start_at
+    if start_dt:
+        saved.start_time = start_dt.strftime("%H:%M")
+    if slot.lesson_code:
+        saved.lesson_code = slot.lesson_code
+        if db is not None and saved.course:
+            course_item = _find_course_lesson_by_code(db, saved.course, slot.lesson_code)
+            if course_item:
+                _apply_course_item_to_lesson(saved, course_item)
+            elif slot.lesson_title:
+                saved.lesson_title = slot.lesson_title
+    elif slot.lesson_title and not saved.lesson_title:
+        saved.lesson_title = slot.lesson_title
+    return saved
+
+
+def _pending_items_for_lesson(
+    db: Session,
+    lesson: ParentReportLesson,
+    settings: ParentReportSettings,
+    now: datetime | None = None,
+    include_report_delay: bool = False,
+    delay_minutes: int | None = None,
+) -> list[dict[str, Any]]:
+    """Повертає всі невідправлені завершені уроки групи (враховує 2+ заняття на тиждень із Logika)."""
+    if lesson.is_paused:
+        return []
+
+    now = now or datetime.now(KYIV_TZ)
+    slots = _logika_slots_for_lesson(db, lesson)
+    if not slots:
+        single = _is_lesson_pending(
+            db,
+            lesson,
+            settings,
+            now=now,
+            include_report_delay=include_report_delay,
+            delay_minutes=delay_minutes,
+        )
+        return [single] if single else []
+
+    today = now.date()
+    window_start = today - timedelta(days=7)
+    results: list[dict[str, Any]] = []
+    seen_dates: set[str] = set()
+
+    for slot in slots:
+        context = _slot_to_schedule_context(
+            slot,
+            settings,
+            include_report_delay=include_report_delay,
+            delay_minutes=delay_minutes,
+        )
+        if context is None:
+            continue
+        slot_date = context["lesson_date"]
+        if slot_date < window_start or slot_date > today:
+            continue
+        if now < context["available_at"]:
+            continue
+        if _lesson_date_is_closed(lesson, slot_date):
+            continue
+        delivery = _blocking_report_run(db, lesson, slot_date)
+        if delivery and delivery.status == "success":
+            continue
+
+        run_date_str = _format_run_date(slot_date)
+        if run_date_str in seen_dates:
+            continue
+        seen_dates.add(run_date_str)
+
+        slot_lesson = _lesson_for_slot(lesson, slot, db)
+        results.append({
+            **_serialize_lesson(slot_lesson, settings),
+            "lesson_date": _format_display_date(slot_date),
+            "lesson_run_date": run_date_str,
+            "ended_at": context["end_dt"].isoformat(),
+            "available_at": context["available_at"].isoformat(),
+            "end_time": context["end_dt"].strftime("%H:%M"),
+            "delivery_status": delivery.status if delivery else None,
+            "delivery_warning": UNCERTAIN_MESSAGE if delivery else "",
+            "is_postponed": False,
+            "postponed_from_date": "",
+            "logika_schedule_id": slot.logika_schedule_id,
+            "extra_makeup_students": _active_extra_makeup_students(lesson, slot_date),
+        })
+
+    # Якщо є активне ручне перенесення на дату поза слотами Logika — також перевіряємо його
+    postponed_start = _parse_iso_datetime(getattr(lesson, "postponed_start_at", None))
+    if postponed_start and _format_run_date(postponed_start.date()) not in seen_dates:
+        manual_postponed = _is_lesson_pending(
+            db,
+            lesson,
+            settings,
+            now=now,
+            include_report_delay=include_report_delay,
+            delay_minutes=delay_minutes,
+        )
+        if manual_postponed:
+            results.append(manual_postponed)
+
+    return results
+
+
 def _is_lesson_pending(
     db: Session,
     lesson: ParentReportLesson,
@@ -1867,6 +2060,29 @@ async def _sync_logika_lesson_before_report(db, lesson, schedule, *, is_auto, fe
     except Exception as error:
         fail(f"Не вдалося перевірити завершений урок у Logika: {error}", 502)
 
+    # Попутно оновлюємо локальний кеш реальних дат Logika для цієї групи
+    try:
+        from routers.logika import save_group_logika_slots
+        db_lesson = db.get(ParentReportLesson, lesson.id) if lesson.id else None
+        if db_lesson and db_lesson.logika_group_id:
+            dated_for_cache = []
+            for item in items:
+                s = _parse_iso_datetime(item.get("start"))
+                st = str(item.get("lessonStatus") or item.get("status") or "").upper()
+                if not s or not item.get("id") or item.get("deleted") or st in {"CANCEL", "CANCELED", "CANCELLED", "DELETED"}:
+                    continue
+                if str((item.get("group") or {}).get("key")) != str(db_lesson.logika_group_id):
+                    continue
+                if config.teacher_id and str((item.get("teacher") or {}).get("key")) != str(config.teacher_id):
+                    continue
+                dated_for_cache.append((item, s))
+            if dated_for_cache:
+                dated_for_cache.sort(key=lambda pair: pair[1])
+                save_group_logika_slots(db, db_lesson, dated_for_cache)
+                db.flush()
+    except Exception:
+        pass
+
     candidates = []
     for item in items:
         start = _parse_iso_datetime(item.get("start"))
@@ -2062,8 +2278,17 @@ def _render_followup_template(template: str, values: dict[str, str], default_tem
     return message.strip()
 
 
-def _next_lesson_start_after_report(lesson: ParentReportLesson, schedule: dict[str, Any]) -> datetime:
+def _next_lesson_start_after_report(
+    lesson: ParentReportLesson,
+    schedule: dict[str, Any],
+    db: Session | None = None,
+) -> datetime:
     start_dt = schedule["start_dt"]
+    if db is not None and lesson and lesson.id:
+        for slot in _logika_slots_for_lesson(db, lesson):
+            slot_start = _parse_iso_datetime(slot.start_at)
+            if slot_start and slot_start > start_dt:
+                return slot_start
     return start_dt + timedelta(days=7)
 
 
@@ -2088,11 +2313,12 @@ def _absent_followup_target_datetime(
     settings: ParentReportSettings,
     lesson: ParentReportLesson,
     schedule: dict[str, Any],
+    db: Session | None = None,
 ) -> datetime:
     now = datetime.now(KYIV_TZ)
     mode = getattr(settings, "absent_followup_schedule_mode", None) or "after_report"
     plan_after = _absent_followup_plan_after_datetime(settings)
-    next_start = _next_lesson_start_after_report(lesson, schedule)
+    next_start = _next_lesson_start_after_report(lesson, schedule, db=db)
 
     if mode == "before_next_lesson":
         send_time = _normalize_time(
@@ -2119,8 +2345,9 @@ def _absent_followup_values(
     schedule: dict[str, Any],
     target_datetime: datetime,
     absents: str,
+    db: Session | None = None,
 ) -> dict[str, str]:
-    next_start = _next_lesson_start_after_report(lesson, schedule)
+    next_start = _next_lesson_start_after_report(lesson, schedule, db=db)
     makeup_dt = next_start - timedelta(minutes=30)
     return {
         "group": lesson.group_name or "",
@@ -2179,9 +2406,9 @@ def _create_report_followup_auto_message(
         if clean_absents
         else getattr(settings, "no_absents_followup_template", None)
     )
-    target_datetime = _absent_followup_target_datetime(settings, lesson, schedule)
+    target_datetime = _absent_followup_target_datetime(settings, lesson, schedule, db=db)
     plan_after_datetime = _absent_followup_plan_after_datetime(settings)
-    values = _absent_followup_values(lesson, schedule, target_datetime, clean_absents)
+    values = _absent_followup_values(lesson, schedule, target_datetime, clean_absents, db=db)
     message = _render_followup_template(
         template or default_template,
         values,
@@ -2311,16 +2538,20 @@ def _record_report_run(
 
 
 def _mark_lesson_reported(db: Session, lesson: ParentReportLesson, lesson_date: date, absents: str | None):
-    lesson.last_report_date = _format_display_date(lesson_date)
+    prev_report_dt = _parse_report_date(lesson.last_report_date or "")
+    if not prev_report_dt or lesson_date >= prev_report_dt:
+        lesson.last_report_date = _format_display_date(lesson_date)
     lesson.absents = (absents or "").strip()
     # Очищуємо одноразовий список додаткових учнів на відпрацювання після відправки звіту за цю дату
     stored_makeup_date = (getattr(lesson, "extra_makeup_lesson_date", None) or "").strip()
     if not stored_makeup_date or stored_makeup_date == lesson_date.isoformat():
         lesson.extra_makeup_students = None
         lesson.extra_makeup_lesson_date = None
-    lesson.postponed_start_at = None
-    lesson.postponed_from_date = None
-    lesson.postponed_created_at = None
+    postponed_dt = _parse_iso_datetime(getattr(lesson, "postponed_start_at", None))
+    if not postponed_dt or postponed_dt.date() <= lesson_date:
+        lesson.postponed_start_at = None
+        lesson.postponed_from_date = None
+        lesson.postponed_created_at = None
     if lesson.lesson_count and str(lesson.lesson_count).strip().isdigit():
         lesson.lesson_count = str(int(str(lesson.lesson_count).strip()) + 1)
 
@@ -2401,6 +2632,11 @@ def _manual_send_context(db, lesson, settings, lesson_date=None, review_run_id=N
     for run in _manual_report_runs(db, lesson.id):
         if requested_date and run.lesson_date == requested_date.isoformat():
             return _manual_report_lesson(lesson, run)
+    # Якщо для цієї дати є реальний слот із Logika — використовуємо саме його дату, час і schedule_id
+    if requested_date:
+        slot = _find_logika_slot_for_date(db, lesson, requested_date)
+        if slot:
+            return _lesson_for_slot(lesson, slot, db)
     if not lesson_date or (current and lesson_date == current["lesson_date"]):
         return lesson
     if not current or lesson_date > _today_kyiv():
@@ -2552,7 +2788,13 @@ async def _send_lesson_report(db, lesson, settings, message, absents, is_auto, i
 
     async with _report_send_lock, _sync_lock:
         db.refresh(lesson)
-        report_lesson = _manual_send_context(db, lesson, settings, lesson_date, review_run_id) if not is_auto else lesson
+        if not is_auto:
+            report_lesson = _manual_send_context(db, lesson, settings, lesson_date, review_run_id)
+        elif lesson_date is not None:
+            slot = _find_logika_slot_for_date(db, lesson, lesson_date)
+            report_lesson = _lesson_for_slot(lesson, slot, db) if slot else lesson
+        else:
+            report_lesson = lesson
         schedule = _lesson_schedule_context(report_lesson, settings)
         if is_auto and schedule and any(run.lesson_date == _format_run_date(schedule["lesson_date"])
                            for run in _manual_report_runs(db, lesson.id)):
@@ -2600,7 +2842,12 @@ async def _send_lesson_report_locked(
 
     delivery_key = None if is_test else f"{lesson.id}:{_format_run_date(schedule['lesson_date'])}"
     if is_auto:
-        due = _lesson_schedule_context(lesson, settings, include_report_delay=True)
+        auto_slot = _find_logika_slot_for_date(db, lesson, schedule["lesson_date"])
+        due = (
+            _slot_to_schedule_context(auto_slot, settings, include_report_delay=True)
+            if auto_slot
+            else _lesson_schedule_context(lesson, settings, include_report_delay=True)
+        )
         if not due or datetime.now(KYIV_TZ) < due["available_at"]:
             raise HTTPException(status_code=409, detail="Автозвіт чекатиме завершення уроку та заданої затримки")
     if resend_of:
@@ -2678,7 +2925,12 @@ async def _send_lesson_report_locked(
     if is_auto:
         # User settings may change while Logika or AI is responding.
         db.refresh(lesson)
-        current = _lesson_schedule_context(lesson, settings, include_report_delay=True)
+        auto_slot = _find_logika_slot_for_date(db, lesson, schedule["lesson_date"])
+        current = (
+            _slot_to_schedule_context(auto_slot, settings, include_report_delay=True)
+            if auto_slot
+            else _lesson_schedule_context(lesson, settings, include_report_delay=True)
+        )
         if lesson.is_paused:
             raise HTTPException(status_code=409, detail="Група на паузі: автозвіт не відправлено")
         if (not current or current["start_dt"] != schedule["start_dt"]
@@ -2812,7 +3064,7 @@ def _collect_pending(
         reviewed_dates.add((lesson.id, run.lesson_date))
         pending.append(item)
     for lesson in lessons:
-        item = _is_lesson_pending(
+        pending_items = _pending_items_for_lesson(
             db,
             lesson,
             settings,
@@ -2820,14 +3072,17 @@ def _collect_pending(
             include_report_delay=include_report_delay,
             delay_minutes=delay_minutes,
         )
-        if not item or (lesson.id, item["lesson_run_date"]) in reviewed_dates:
+        if not pending_items:
             continue
         telegram_group = _telegram_group_for_lesson(db, lesson)
-        item["telegram_group_id"] = telegram_group.id if telegram_group else None
-        item["telegram_group_name"] = telegram_group.name if telegram_group else ""
-        item["mapping_ready"] = bool(telegram_group)
-        item["manual_required"] = False
-        pending.append(item)
+        for item in pending_items:
+            if (lesson.id, item["lesson_run_date"]) in reviewed_dates:
+                continue
+            item["telegram_group_id"] = telegram_group.id if telegram_group else None
+            item["telegram_group_name"] = telegram_group.name if telegram_group else ""
+            item["mapping_ready"] = bool(telegram_group)
+            item["manual_required"] = False
+            pending.append(item)
     return pending
 
 
@@ -2858,6 +3113,7 @@ async def process_auto_reports():
                 continue
 
             try:
+                target_date = date.fromisoformat(item["lesson_run_date"]) if item.get("lesson_run_date") else None
                 await _send_lesson_report(
                     db,
                     lesson,
@@ -2866,6 +3122,7 @@ async def process_auto_reports():
                     absents=lesson.absents or "",
                     is_auto=True,
                     is_test=False,
+                    lesson_date=target_date,
                 )
             except HTTPException as error:
                 db.rollback()
@@ -3505,6 +3762,7 @@ def delete_schedule_row(lesson_id: int, db: Session = Depends(get_db)):
     lesson = db.query(ParentReportLesson).filter(ParentReportLesson.id == lesson_id).first()
     if not lesson:
         raise HTTPException(status_code=404, detail="Урок не знайдено")
+    db.query(ParentReportLogikaSlot).filter(ParentReportLogikaSlot.lesson_id == lesson_id).delete(synchronize_session=False)
     db.delete(lesson)
     db.commit()
     return {"ok": True}
