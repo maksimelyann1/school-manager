@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.24",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.24/SchoolManager_Setup.exe",
+  "changelog": "• Кнопка «Хто відсутній» на Головній: якщо сесія Logika зайнята браузером, програма тепер сама перепідключається при натисканні кнопки й одразу повертає готовий список «Зараз відсутні: …» без помилки авторизації.\n• Усі покращення v2.23: реальні дати уроків із Logika (підтримка 2+ уроків на тиждень і канікул), виправлення віджетів Windows при вимкненні ПК та стабільна робота у фоні.",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.24/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.24/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}

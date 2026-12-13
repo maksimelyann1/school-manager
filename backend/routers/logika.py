@@ -821,7 +821,12 @@ async def fetch_live_absents_for_lesson(
         return await _fetch_live_absents_for_lesson(lesson_id, db, lesson_date=lesson_date)
 
 
-async def _fetch_live_absents_for_lesson(lesson_id: int, db: Session, lesson_date: Optional[str] = None):
+async def _fetch_live_absents_for_lesson(
+    lesson_id: int,
+    db: Session,
+    lesson_date: Optional[str] = None,
+    _retried_reauth: bool = False,
+):
     lesson = db.query(ParentReportLesson).filter(ParentReportLesson.id == lesson_id).first()
     if not lesson:
         raise HTTPException(status_code=404, detail="Урок не знайдено")
@@ -830,6 +835,22 @@ async def _fetch_live_absents_for_lesson(lesson_id: int, db: Session, lesson_dat
 
     settings = get_or_create_logika_settings(db)
     db.refresh(settings)
+    if not settings.login or not settings.password:
+        raise HTTPException(status_code=400, detail="Акаунт Logika не налаштований")
+
+    # Якщо сесія зараз порожня (наприклад, зайнята браузером) — за явним кліком користувача відновлюємо її самі
+    if not settings.access_token:
+        log_event("INFO", "Logika", f"Оперативна перевірка відсутніх для '{lesson.group_name}': відновлюємо сесію Logika")
+        await _finish_explicit_login(
+            _complete_explicit_auth,
+            settings,
+            settings.login.strip(),
+            settings.password.strip(),
+            db,
+        )
+        db.refresh(settings)
+        _retried_reauth = True
+
     client = get_authenticated_client(settings)
     session = LogikaSession(settings)
 
@@ -909,7 +930,27 @@ async def _fetch_live_absents_for_lesson(lesson_id: int, db: Session, lesson_dat
         }
     except LogikaSessionExpired as error:
         db.rollback()
+        session.save(db, client, rejected=True)
+        if not _retried_reauth and settings.login and settings.password:
+            log_event("INFO", "Logika", f"Сесію зайнято браузером — перепідключаємося для перевірки відсутніх '{lesson.group_name}'")
+            db.refresh(settings)
+            await _finish_explicit_login(
+                _complete_explicit_auth,
+                settings,
+                settings.login.strip(),
+                settings.password.strip(),
+                db,
+            )
+            return await _fetch_live_absents_for_lesson(
+                lesson_id,
+                db,
+                lesson_date=lesson_date,
+                _retried_reauth=True,
+            )
         raise _reject_session(db, session, client, error) from None
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         session.save(db, client)

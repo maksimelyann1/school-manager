@@ -370,6 +370,72 @@ class LogikaScheduleDatesTests(unittest.TestCase):
         self.db.refresh(lesson)
         self.assertEqual(lesson.absents, "Попередній звіт")
 
+    def test_live_absents_auto_recovers_when_session_taken_by_browser(self):
+        """Якщо сесію зайнято браузером, кнопка «Відсутні» сама перепідключається й повертає результат."""
+        from logika_client import LogikaSessionExpired
+
+        tg = self._seed_group_and_settings()
+        lesson = ParentReportLesson(
+            group_name="Пайтон старт",
+            telegram_group_id=tg.id,
+            day="Нд",
+            start_time="12:00",
+            course="Python Start",
+            lesson_code="М2У5",
+            duration_minutes=90,
+            logika_group_id=501,
+            logika_schedule_id=2001,
+        )
+        self.db.add(lesson)
+        self.db.commit()
+
+        lesson_date = datetime(2026, 12, 13, 12, 0, tzinfo=parents_report.KYIV_TZ)
+        expired_client = MagicMock()
+        expired_client.access_token = "old"
+        expired_client.refresh_token = "old_ref"
+        expired_client.xsrf_token = "old_xsrf"
+        expired_client.token_expires_at = None
+        expired_client.get_group_schedule.side_effect = LogikaSessionExpired("browser_login")
+
+        fresh_client = MagicMock()
+        fresh_client.access_token = "new_tok"
+        fresh_client.refresh_token = "new_ref"
+        fresh_client.xsrf_token = "new_xsrf"
+        fresh_client.token_expires_at = None
+        fresh_client.get_group_schedule.return_value = [
+            {
+                "id": 2001,
+                "start": lesson_date.isoformat(),
+                "duration": 5400,
+                "group": {"key": 501, "value": "Пайтон старт"},
+                "teacher": {"key": 77},
+                "lessonStatus": "PLANNED",
+            }
+        ]
+        fresh_client.get_live_attendance.return_value = {
+            "total": 3,
+            "present": ["Іваненко Олег", "Петренко Анна"],
+            "absent": ["Коваленко Ігор"],
+            "excluded_count": 0,
+        }
+
+        def fake_reauth(settings, login_str, password_str, db):
+            settings.access_token = "new_tok"
+            settings.refresh_token = "new_ref"
+            settings.xsrf_token = "new_xsrf"
+            db.commit()
+            return {"success": True}
+
+        with patch.object(logika, "get_authenticated_client", side_effect=[expired_client, fresh_client]), \
+                patch.object(logika, "_complete_explicit_auth", side_effect=fake_reauth) as mock_reauth:
+            result = asyncio.run(
+                logika.fetch_live_absents_for_lesson(lesson.id, self.db, lesson_date="2026-12-13")
+            )
+
+        mock_reauth.assert_called_once()
+        self.assertTrue(result["success"])
+        self.assertEqual(result["message"], "Зараз відсутні: Коваленко Ігор")
+
 
 if __name__ == "__main__":
     unittest.main()
