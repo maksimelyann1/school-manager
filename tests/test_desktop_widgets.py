@@ -360,5 +360,50 @@ class WidgetPersistenceTests(unittest.TestCase):
         reloaded = self.manager()
         self.assertTrue(reloaded.widgets[0]['visible'])
 
+    def test_widget_remembers_separate_coordinates_per_display(self):
+        """На кожному екрані віджет зберігає власні координати (наприклад, справа на головному й зліва на другому)."""
+        manager = self.manager()
+        widget_id = manager.create('calendar')['widgets'][0]['id']
+        window = SimpleNamespace(evaluate_js=lambda *_: None)
+        manager.windows[widget_id] = window
+        manager._place = lambda *_: None
+
+        primary_right = {'x': 1500, 'y': 100, 'width': 380, 'height': 520}
+        side_left = {'x': 1940, 'y': 80, 'width': 380, 'height': 520}
+        current = {'x': 100, 'y': 100, 'width': 380, 'height': 520}
+        manager._bounds = lambda w: dict(current)
+
+        with patch('desktop_widgets.sys.platform', 'win32'), patch('desktop_widgets.displays', return_value=SCREENS):
+            # 1. Ставимо віджет справа на головному екрані (SCREENS[0])
+            with patch.object(manager, '_drag_native', side_effect=lambda w: current.update(primary_right)):
+                manager.begin_drag(widget_id)
+            pos_primary = manager._find(widget_id)['position']
+            self.assertEqual(pos_primary['display_id'], SCREENS[0]['id'])
+            self.assertGreater(pos_primary['u'], 0.8)
+
+            # 2. Перетягуємо віджет зліва на другий екран (SCREENS[2] — правий монітор)
+            with patch.object(manager, '_drag_native', side_effect=lambda w: current.update(side_left)):
+                manager.begin_drag(widget_id)
+            pos_side = manager._find(widget_id)['position']
+            self.assertEqual(pos_side['display_id'], SCREENS[2]['id'])
+            self.assertLess(pos_side['u'], 0.2)
+
+            # 3. Перемикаємо назад на головний екран -> повертається саме справа!
+            manager.update(widget_id, {'display_id': SCREENS[0]['id']})
+            restored_primary = manager._find(widget_id)['position']
+            self.assertEqual(restored_primary['display_id'], SCREENS[0]['id'])
+            self.assertAlmostEqual(restored_primary['u'], pos_primary['u'], places=4)
+
+            # 4. Перемикаємо на другий екран -> повертається саме зліва!
+            manager.update(widget_id, {'display_id': SCREENS[2]['id']})
+            restored_side = manager._find(widget_id)['position']
+            self.assertEqual(restored_side['display_id'], SCREENS[2]['id'])
+            self.assertAlmostEqual(restored_side['u'], pos_side['u'], places=4)
+
+        # 5. Якщо другий екран від'єднати — на головному віджет стає саме в координати головного (справа)!
+        reloaded = self.manager()
+        fallback_bounds = resolve_position(reloaded._find(widget_id), [SCREENS[0]])
+        self.assertGreater(fallback_bounds['x'], 1400)
+
 
 if __name__ == '__main__': unittest.main()

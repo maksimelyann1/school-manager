@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { useNotificationFocus } from '../components/NotificationNavigation'
 import FilePreviewChip from '../components/FilePreviewChip'
 import FloatingPanel from '../components/FloatingPanel'
+import GroupAvatar from '../components/GroupAvatar'
 import MessageComposer from '../components/MessageComposer'
 import StickerPreview from '../components/StickerPreview'
 import { useToast } from '../components/ToastProvider'
@@ -925,6 +926,7 @@ function AutoMessages() {
                                 <div className="auto-selected-groups-chips">
                                     {selectedGroupsList.map(group => (
                                         <div key={group.id} className="group-picker-selected auto-group-chip">
+                                            <GroupAvatar groupId={group.id} name={group.name} size={20} />
                                             <span>{group.name}</span>
                                             {group.category_name && <small>{group.category_name}</small>}
                                             <button type="button" onClick={() => removeSelectedPickerGroup(group.id)} aria-label={`Прибрати ${group.name}`}>×</button>
@@ -988,7 +990,10 @@ function AutoMessages() {
                                                         className={`group-picker-option ${isSelected ? 'selected' : ''}`}
                                                         onClick={() => togglePickerGroup(group)}
                                                     >
-                                                        <span>{isSelected ? '✓ ' : ''}{group.name}</span>
+                                                        <span className="group-name-with-avatar">
+                                                            <GroupAvatar groupId={group.id} name={group.name} size={24} />
+                                                            <span>{isSelected ? '✓ ' : ''}{group.name}</span>
+                                                        </span>
                                                         <small>
                                                             {[group.lesson_day, group.lesson_time].filter(Boolean).join(' · ') || 'Telegram група'}
                                                         </small>

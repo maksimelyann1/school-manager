@@ -9,8 +9,9 @@ import threading
 from uuid import uuid4
 
 from desktop_widget_layout import (
-    KINDS, SIZES, choose_display, find_display, remember_position, remember_resized_position,
-    resolve_position, validate_change,
+    KINDS, SIZES, choose_display, find_display, get_display_position,
+    is_valid_position, remember_position, remember_resized_position,
+    resolve_position, store_display_position, validate_change,
 )
 
 
@@ -168,8 +169,19 @@ class WidgetManager:
                 validated = validate_change(row, {key: row[key] for key in ('visible', 'locked', 'on_top', 'opacity', 'size')})
                 position = validated.get('position')
                 if position:
-                    if not isinstance(position.get('display_id'), str) or any(type(position.get(k)) not in (int, float) or not 0 <= position[k] <= 1 for k in ('u', 'v')) or any(type(position.get(k)) is not int or not 200 <= position[k] <= 1600 for k in ('width', 'height')):
+                    if not is_valid_position(position):
                         raise ValueError('Некоректна позиція')
+                raw_by_display = validated.get('positions_by_display')
+                if raw_by_display is not None:
+                    if not isinstance(raw_by_display, dict):
+                        raise ValueError('Некоректна карта позицій')
+                    cleaned = {}
+                    for disp_key, disp_pos in raw_by_display.items():
+                        if isinstance(disp_key, str) and is_valid_position(disp_pos):
+                            cleaned[disp_key] = dict(disp_pos)
+                    validated['positions_by_display'] = cleaned
+                if position:
+                    store_display_position(validated, position)
                 self.widgets.append(validated)
         except Exception as error:
             self.widgets = []
@@ -379,6 +391,7 @@ class WidgetManager:
                 monitors = displays()
                 if not widget.get('position') and monitors:
                     widget['position'] = remember_position(self._bounds(window), monitors)
+                    store_display_position(widget, widget['position'])
                     self._save()
         except Exception as error:
             self.log(f'Віджети: відкриття, {type(error).__name__}')
@@ -422,7 +435,12 @@ class WidgetManager:
                 monitor = find_display(displays(), changes['display_id'])
                 if monitor is None:
                     raise ValueError('Цей екран зараз не підключений')
-                updated['position']['display_id'] = monitor['id']
+                saved_for_monitor = get_display_position(updated, monitor)
+                if saved_for_monitor:
+                    updated['position'] = {**saved_for_monitor, 'display_id': monitor['id']}
+                else:
+                    updated['position']['display_id'] = monitor['id']
+                store_display_position(updated, updated['position'])
             self.widgets[self.widgets.index(widget)] = updated
             self._save()
         if not updated['visible'] and window:
@@ -496,7 +514,9 @@ class WidgetManager:
                 # Windows also moves windows during display changes. Save only a completed user drag.
                 bounds = self._bounds(window)
                 if bounds != initial_bounds:
-                    widget['position'] = remember_position(bounds, monitors)
+                    moved_pos = remember_position(bounds, monitors)
+                    widget['position'] = moved_pos
+                    store_display_position(widget, moved_pos)
                     self.applied[widget_id] = bounds
                     self._save()
         return True
@@ -525,7 +545,9 @@ class WidgetManager:
             bounds = self._bounds(self.windows[widget_id])
             screen = choose_display(bounds, monitors)
             desired = {**bounds, 'width': round(width * screen.get('scale', 1)), 'height': round(height * screen.get('scale', 1))}
-            widget['position'] = remember_resized_position(widget, desired, monitors)
+            resized_pos = remember_resized_position(widget, desired, monitors)
+            widget['position'] = resized_pos
+            store_display_position(widget, remember_position(desired, monitors))
             self._save()
         self._place(widget_id)
         return True
@@ -548,7 +570,9 @@ class WidgetManager:
                 lower = min(work[key], max(200 * scale, minimum * pixel_ratio))
                 upper = min(work[key], 1600 * scale, maximum * pixel_ratio)
                 bounds[key] = round(max(lower, min(upper, bounds[key] + delta * pixel_ratio)))
-            widget['position'] = remember_resized_position(widget, bounds, monitors)
+            resized_pos = remember_resized_position(widget, bounds, monitors)
+            widget['position'] = resized_pos
+            store_display_position(widget, remember_position(bounds, monitors))
             self._save()
         self._place(widget_id)
         return True

@@ -37,16 +37,67 @@ def remember_resized_position(widget, bounds, displays):
     return position
 
 
+def is_valid_position(position):
+    if not isinstance(position, dict):
+        return False
+    return (
+        isinstance(position.get('display_id'), str)
+        and all(type(position.get(k)) in (int, float) and 0 <= position[k] <= 1 for k in ('u', 'v'))
+        and all(type(position.get(k)) is int and 200 <= position[k] <= 1600 for k in ('width', 'height'))
+    )
+
+
+def _display_keys(display):
+    if isinstance(display, str):
+        return {display.casefold()}
+    keys = {str(display.get('id', '')).casefold()}
+    device = str(display.get('device', '') or '').casefold()
+    if device:
+        keys.add(device)
+    return {k for k in keys if k}
+
+
+def get_display_position(widget, display):
+    """Повертає збережені координати віджета саме для конкретного екрана, якщо вони є."""
+    by_display = widget.get('positions_by_display')
+    if not isinstance(by_display, dict) or not display:
+        return None
+    keys = _display_keys(display)
+    for key, pos in by_display.items():
+        if isinstance(key, str) and key.casefold() in keys and is_valid_position(pos):
+            return dict(pos)
+    return None
+
+
+def store_display_position(widget, position):
+    """Зберігає координати віджета у словнику позицій по екранах (без втрати інших моніторів)."""
+    if not is_valid_position(position):
+        return
+    by_display = widget.get('positions_by_display')
+    if not isinstance(by_display, dict):
+        by_display = {}
+        widget['positions_by_display'] = by_display
+    target_key = position['display_id']
+    target_fold = target_key.casefold()
+    for existing_key in list(by_display):
+        if isinstance(existing_key, str) and existing_key.casefold() == target_fold and existing_key != target_key:
+            by_display.pop(existing_key, None)
+    by_display[target_key] = dict(position)
+
+
 def resolve_position(widget, displays, index=0):
     preferred = widget.get('position') or {}
     display = find_display(displays, preferred.get('display_id'))
     display = display or next((d for d in displays if d.get('primary')), displays[0])
+    # Якщо для цього екрана вже збережені власні координати — використовуємо саме їх
+    saved = get_display_position(widget, display)
+    source = saved or preferred
     area = display['work']
     scale = display.get('scale', 1)
     defaults = SIZES[widget['size']]
-    width = min(area['width'], round(preferred.get('width', defaults[0]) * scale))
-    height = min(area['height'], round(preferred.get('height', defaults[1]) * scale))
-    u, v = preferred.get('u', 1), preferred.get('v', min(.8, .08 + .12 * index))
+    width = min(area['width'], round(source.get('width', defaults[0]) * scale))
+    height = min(area['height'], round(source.get('height', defaults[1]) * scale))
+    u, v = source.get('u', 1), source.get('v', min(.8, .08 + .12 * index))
     return {'x': round(area['x'] + max(0, area['width'] - width) * u),
             'y': round(area['y'] + max(0, area['height'] - height) * v), 'width': width, 'height': height}
 
@@ -71,9 +122,19 @@ def validate_change(widget, changes):
         result['size'] = changes['size']
         if result.get('position') and changes['size'] != widget['size']:
             result['position']['width'], result['position']['height'] = SIZES[changes['size']]
+            store_display_position(result, result['position'])
     if 'display_id' in changes:
         if not isinstance(changes['display_id'], str):
             raise ValueError('Невідомий екран')
-        width, height = SIZES[result['size']]
-        result['position'] = {**(result.get('position') or {'u': 1, 'v': .08, 'width': width, 'height': height}), 'display_id': changes['display_id']}
+        # Спершу зберігаємо позицію попереднього екрана
+        if is_valid_position(result.get('position')):
+            store_display_position(result, result['position'])
+        target_id = changes['display_id']
+        saved = get_display_position(result, target_id)
+        if saved:
+            result['position'] = {**saved, 'display_id': target_id}
+        else:
+            width, height = SIZES[result['size']]
+            result['position'] = {**(result.get('position') or {'u': 1, 'v': .08, 'width': width, 'height': height}), 'display_id': target_id}
+        store_display_position(result, result['position'])
     return result

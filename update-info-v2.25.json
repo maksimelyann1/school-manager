@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.25",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.25/SchoolManager_Setup.exe",
+  "changelog": "• Аватарки груп як у Telegram: у вкладках «Повідомлення», «Автоповідомлення» та «Налаштування» тепер відображаються круглі аватарки Telegram-груп із локальним кешуванням.\n• Кнопка Magic (ШІ): покращено промпт — тепер довгі тексти автоматично розбиваються на логічні абзаци з переносами, підбираються контекстні емодзі й виправляються помилки без зміни концепту повідомлення.\n• Віджети: виправлено помилку повзунка прозорості фону та додано збереження окремих координат прикріплення для кожного екрана (монітора).\n• Інтерфейс «Повідомлень»: виправлено накладання колонок в «Історії відправлень», вирівняно розмір кнопок «Відправити» та «Відкладені повідомлення», прибрано обрізання смайлика.",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.25/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.25/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}

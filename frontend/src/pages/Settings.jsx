@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useLocation } from 'react-router-dom'
 import { AppSelect, TimePicker } from '../components/FormControls'
+import GroupAvatar from '../components/GroupAvatar'
 import TelegramAuthPanel from '../components/TelegramAuthPanel'
 import { useToast } from '../components/ToastProvider'
 import { getSearchVariations } from '../utils/search'
@@ -2150,7 +2151,12 @@ function Settings() {
                                     <tbody>
                                         {sortedGroups.map(group => (
                                             <tr key={group.id}>
-                                                <td><strong>{group.name}</strong></td>
+                                                <td>
+                                                    <div className="group-name-with-avatar">
+                                                        <GroupAvatar groupId={group.id} name={group.name} size={28} />
+                                                        <strong>{group.name}</strong>
+                                                    </div>
+                                                </td>
                                                 <td>
                                                     {group.category_name
                                                         ? <span className="category-badge">📁 {group.category_name}</span>

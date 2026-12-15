@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { saveFilesToDB, getFilesFromDB, deleteOldFilesFromDB } from '../utils/db'
 import { clearDraft, readDraft, writeDraft } from '../utils/draftStorage'
 import { getSearchVariations } from '../utils/search'
+import GroupAvatar from '../components/GroupAvatar'
 import HistoryFileChip from '../components/HistoryFileChip'
 import MessageComposer from '../components/MessageComposer'
 import StickerPreview from '../components/StickerPreview'
@@ -978,6 +979,7 @@ function SendMessage() {
                                                 checked={selectedGroups.includes(group.id)}
                                                 onChange={() => toggleGroup(group.id)}
                                             />
+                                            <GroupAvatar groupId={group.id} name={group.name} size={36} />
                                             <div style={{ minWidth: 0, overflow: 'hidden', flex: 1 }}>
                                                 <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
                                                     {group.name}
@@ -1085,10 +1087,9 @@ function SendMessage() {
                     <div className="send-message-actions-row">
                         <button
                             type="button"
-                            className="btn btn-primary"
+                            className="btn btn-primary send-submit-btn"
                             onClick={sendMessage}
                             disabled={sending}
-                            style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}
                         >
                             {sending ? (
                                 <>
@@ -1244,29 +1245,19 @@ function SendMessage() {
                                                     </span>
                                                 )}
                                             </td>
-                                            <td style={{ maxWidth: '150px' }}>
+                                            <td style={{ width: '220px', maxWidth: '220px', overflow: 'hidden' }}>
                                                 {groupResults.length > 0 ? (
-                                                    <div className="history-file-list">
+                                                    <div className="history-file-list history-group-list">
                                                         {groupResults.map((g, i) => (
                                                             <span
                                                                 key={i}
-                                                                style={{
-                                                                    fontSize: '0.85em',
-                                                                    background: 'var(--bg-card)',
-                                                                    padding: '3px 6px',
-                                                                    borderRadius: '4px',
-                                                                    border: '1px solid var(--border)',
-                                                                    display: 'flex',
-                                                                    alignItems: 'center',
-                                                                    gap: '6px',
-                                                                    minWidth: 0
-                                                                }}
+                                                                className="history-group-chip"
                                                                 title={g.error ? `${g.group_name}: ${g.error}` : g.group_name}
                                                             >
                                                                 <span style={{ color: g.success ? 'var(--success)' : 'var(--danger)', fontWeight: 700, flex: '0 0 auto' }}>
                                                                     {g.success ? '✓' : '✕'}
                                                                 </span>
-                                                                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                                                <span className="history-group-chip-name">
                                                                     {g.group_name}
                                                                 </span>
                                                             </span>
@@ -1274,18 +1265,21 @@ function SendMessage() {
                                                     </div>
                                                 ) : <span style={{ color: 'var(--text-secondary)' }}>-</span>}
                                             </td>
-                                            <td style={{ maxWidth: '300px' }}>
-                                                {item.message ? (
-                                                    <div>
+                                            <td style={{ maxWidth: '340px', overflow: 'hidden' }}>
+                                                {item.message ? (() => {
+                                                    const plainMessage = String(item.message).replace(/<\/?[^>]+>/g, '');
+                                                    return (
+                                                    <div style={{ minWidth: 0, maxWidth: '100%' }}>
                                                         <div style={{ 
                                                             overflow: isMsgExpanded ? 'visible' : 'hidden', 
                                                             textOverflow: isMsgExpanded ? 'clip' : 'ellipsis', 
                                                             whiteSpace: isMsgExpanded ? 'pre-wrap' : 'nowrap',
+                                                            wordBreak: 'break-word',
                                                             maxHeight: isMsgExpanded ? 'none' : '1.5em'
                                                         }}>
-                                                            {item.message}
+                                                            {plainMessage}
                                                         </div>
-                                                        {item.message.length > 40 && (
+                                                        {plainMessage.length > 40 && (
                                                             <button 
                                                                 onClick={() => toggleMsgExpand(item.id)}
                                                                 style={{ background: 'none', border: 'none', color: 'var(--primary)', padding: 0, marginTop: '4px', cursor: 'pointer', fontSize: '0.85em' }}
@@ -1294,7 +1288,8 @@ function SendMessage() {
                                                             </button>
                                                         )}
                                                     </div>
-                                                ) : <span style={{ color: 'var(--text-secondary)' }}>Без тексту</span>}
+                                                    );
+                                                })() : <span style={{ color: 'var(--text-secondary)' }}>Без тексту</span>}
                                             </td>
                                             <td>
                                                 {(item.files && item.files.length > 0) || (item.stickers && item.stickers.length > 0) ? (

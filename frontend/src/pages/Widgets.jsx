@@ -56,7 +56,8 @@ export default function Widgets() {
             delete next[widget.id]
             return next
         })
-        const nextOpacity = 100 - transparency
+        if (!Number.isFinite(transparency)) return
+        const nextOpacity = Math.max(35, Math.min(100, 100 - transparency))
         if (nextOpacity !== widget.opacity) {
             update(widget.id, { opacity: nextOpacity })
         }
@@ -149,11 +150,16 @@ export default function Widgets() {
                                     value={transparency}
                                     disabled={busy}
                                     aria-label="Прозорість фону віджета"
-                                    onChange={e => setDraftTransparency(prev => ({ ...prev, [widget.id]: Number(e.currentTarget.value) }))}
-                                    onPointerUp={e => commitTransparency(widget, e.currentTarget.value)}
-                                    onTouchEnd={e => commitTransparency(widget, e.currentTarget.value)}
-                                    onBlur={e => { if (draftTransparency[widget.id] !== undefined) commitTransparency(widget, e.currentTarget.value) }}
-                                    onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) commitTransparency(widget, e.currentTarget.value) }}
+                                    onChange={e => {
+                                        const nextValue = Number(e.target.value)
+                                        if (Number.isFinite(nextValue)) {
+                                            setDraftTransparency(prev => ({ ...prev, [widget.id]: nextValue }))
+                                        }
+                                    }}
+                                    onPointerUp={e => commitTransparency(widget, e.target.value)}
+                                    onTouchEnd={e => commitTransparency(widget, e.target.value)}
+                                    onBlur={e => { if (draftTransparency[widget.id] !== undefined) commitTransparency(widget, e.target.value) }}
+                                    onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) commitTransparency(widget, e.target.value) }}
                                 />
                             </label>
                         </div>
