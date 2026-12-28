@@ -23,17 +23,37 @@ export const stickerKey = (sticker) => (
     sticker?.file_id || `${sticker?.pack_short_name || ''}:${sticker?.document_id || sticker?.id || ''}`
 )
 
-export function extractUrlFromHtml(html) {
-    if (!html) return ''
+export function extractMediaUrlFromHtml(html) {
+    if (!html || typeof DOMParser === 'undefined') return ''
     const doc = new DOMParser().parseFromString(html, 'text/html')
-    return doc.querySelector('img, video, source')?.getAttribute('src')
-        || doc.querySelector('a')?.getAttribute('href')
-        || ''
+    // Якщо в HTML є реальний видимий текст — це текстовий фрагмент, а не окреме зображення
+    const visibleText = (doc.body?.textContent || '').trim()
+    if (visibleText) return ''
+    const src = doc.querySelector('img, video, source')?.getAttribute('src') || ''
+    return /^https?:\/\//i.test(src) ? src : ''
+}
+
+export function extractUrlFromHtml(html) {
+    if (!html || typeof DOMParser === 'undefined') return ''
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    const mediaSrc = doc.querySelector('img, video, source')?.getAttribute('src') || ''
+    if (/^https?:\/\//i.test(mediaSrc)) return mediaSrc
+    const visibleText = (doc.body?.textContent || '').trim()
+    if (visibleText) return ''
+    const href = doc.querySelector('a')?.getAttribute('href') || ''
+    return /^https?:\/\//i.test(href) ? href : ''
 }
 
 export function extractUrlFromText(text) {
-    const match = (text || '').match(/https?:\/\/[^\s"'<>]+/i)
-    return match ? match[0] : ''
+    const trimmed = String(text || '').trim()
+    if (!trimmed) return ''
+    // Лише якщо весь рядок є чистим URL (наприклад, із text/uri-list при перетягуванні файлу), а не текстом повідомлення
+    if (/^https?:\/\/[^\s"'<>]+$/i.test(trimmed)) return trimmed
+    return ''
+}
+
+export function clipboardHasPlainText(clipboardData) {
+    return Boolean(String(clipboardData?.getData?.('text/plain') || '').trim())
 }
 
 export function filesFromDataTransfer(dataTransfer) {
@@ -45,7 +65,7 @@ export function filesFromClipboardData(clipboardData) {
     for (const item of Array.from(clipboardData?.items || [])) {
         if (item.kind === 'file') {
             const file = item.getAsFile()
-            if (file) files.push(file)
+            if (file && file.size > 0) files.push(file)
         }
     }
     return files
@@ -53,7 +73,59 @@ export function filesFromClipboardData(clipboardData) {
 
 export function urlFromTransferData(data) {
     return extractUrlFromHtml(data?.getData?.('text/html'))
-        || extractUrlFromText(data?.getData?.('text/uri-list') || data?.getData?.('text/plain'))
+        || extractUrlFromText(data?.getData?.('text/uri-list'))
+}
+
+export function mediaUrlFromClipboardData(clipboardData) {
+    if (clipboardHasPlainText(clipboardData)) return ''
+    return extractMediaUrlFromHtml(clipboardData?.getData?.('text/html'))
+}
+
+export async function readClipboardTextSafely() {
+    if (globalThis.window?.pywebview?.api?.read_clipboard_text) {
+        try {
+            const result = await globalThis.window.pywebview.api.read_clipboard_text()
+            if (typeof result?.text === 'string' && result.text.length > 0) {
+                return result.text
+            }
+        } catch (_) {
+            // Перейдемо до браузерного API нижче
+        }
+    }
+    if (globalThis.navigator?.clipboard?.readText) {
+        return await globalThis.navigator.clipboard.readText()
+    }
+    return ''
+}
+
+export async function writeClipboardTextSafely(text) {
+    const value = String(text ?? '')
+    if (!value) return false
+    try {
+        if (globalThis.navigator?.clipboard?.writeText) {
+            await globalThis.navigator.clipboard.writeText(value)
+            return true
+        }
+    } catch (_) {
+        // Резервний спосіб для WebView2 без дозволу Clipboard API
+    }
+    try {
+        const doc = globalThis.document
+        if (!doc?.body) return false
+        const area = doc.createElement('textarea')
+        area.value = value
+        area.setAttribute('readonly', '')
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        area.style.pointerEvents = 'none'
+        doc.body.appendChild(area)
+        area.select()
+        const copied = doc.execCommand('copy')
+        doc.body.removeChild(area)
+        return Boolean(copied)
+    } catch (_) {
+        return false
+    }
 }
 
 export async function filesFromNavigatorClipboard() {

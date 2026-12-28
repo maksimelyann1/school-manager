@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { TimePicker } from './FormControls'
+import GroupAvatar from './GroupAvatar'
 import { useToast } from './ToastProvider'
 import { useApi } from '../hooks/useApi'
 import { getSearchVariations } from '../utils/search'
+import { stripTelegramFormatting } from '../utils/telegramFormatting'
 
 const MEDIA_LABELS = {
     photo: 'Фото',
@@ -355,7 +357,10 @@ export default function TelegramScheduledPanel({ categories = [], activeCategory
                                                 <span className="scheduled-time-badge">
                                                     {formatScheduledDate(item.date)}
                                                 </span>
-                                                <strong className="scheduled-group-name">{item.group_name}</strong>
+                                                <span className="group-name-with-avatar">
+                                                    <GroupAvatar groupId={item.group_id} name={item.group_name} size={22} />
+                                                    <strong className="scheduled-group-name">{item.group_name}</strong>
+                                                </span>
                                                 {item.auto_message_id && (
                                                     <span className="scheduled-source-tag auto">Авторозсилка</span>
                                                 )}
@@ -367,7 +372,7 @@ export default function TelegramScheduledPanel({ categories = [], activeCategory
                                             </div>
                                             <div className="scheduled-item-preview">
                                                 {item.text?.trim()
-                                                    ? item.text
+                                                    ? stripTelegramFormatting(item.text)
                                                     : <span style={{ fontStyle: 'italic' }}>Без тексту ({MEDIA_LABELS[item.media_type] || 'вкладення'})</span>}
                                             </div>
                                         </div>

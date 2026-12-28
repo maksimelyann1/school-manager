@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { API_URL } from '../api/client'
+import GroupAvatar from '../components/GroupAvatar'
 import IntegrationStatusCard from '../components/IntegrationStatusCard'
 import RefreshButton from '../components/RefreshButton'
 import { useToast } from '../components/ToastProvider'
 import UpcomingBroadcastModal from '../components/UpcomingBroadcastModal'
+import { stripTelegramFormatting } from '../utils/telegramFormatting'
 
 
 export default function Dashboard() {
@@ -578,6 +580,13 @@ export default function Dashboard() {
 
                                                 <div className="dashboard-today-info-col">
                                                     <div className="dashboard-today-group">
+                                                        {lesson.telegram_group_id && (
+                                                            <GroupAvatar
+                                                                groupId={lesson.telegram_group_id}
+                                                                name={lesson.telegram_group_name || lesson.group_name}
+                                                                size={24}
+                                                            />
+                                                        )}
                                                         <strong>{lesson.group_name}</strong>
                                                         {lesson.is_postponed && (
                                                             <span className="dashboard-today-tag postponed">Перенесено</span>
@@ -913,10 +922,15 @@ export default function Dashboard() {
                                                     {msg.time_left}
                                                 </span>
                                             </td>
-                                            <td style={{ fontWeight: 600, wordBreak: 'break-word' }}>{msg.group_name}</td>
+                                            <td style={{ fontWeight: 600, wordBreak: 'break-word' }}>
+                                                <div className="group-name-with-avatar">
+                                                    <GroupAvatar groupId={msg.group_id} name={msg.group_name} size={26} />
+                                                    <span>{msg.group_name}</span>
+                                                </div>
+                                            </td>
                                             <td>
                                                 <div className="dashboard-upcoming-preview">
-                                                    {msg.message || 'Без тексту'}
+                                                    {stripTelegramFormatting(msg.message).trim() || 'Без тексту'}
                                                 </div>
                                             </td>
                                         </tr>

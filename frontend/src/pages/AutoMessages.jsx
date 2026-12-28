@@ -14,6 +14,7 @@ import { useDragDropFiles } from '../hooks/useDragDropFiles'
 import { getSearchVariations } from '../utils/search'
 import { clearDraft, readDraft, writeDraft } from '../utils/draftStorage'
 import { getFileName, getFileType, isServerFile, stickerKey, toServerFile } from '../utils/fileInputs'
+import { stripTelegramFormatting } from '../utils/telegramFormatting'
 
 const AUTO_CREATE_DRAFT_KEY = 'auto_message_create'
 const autoEditDraftKey = (id) => `auto_message_edit_${id}`
@@ -408,8 +409,10 @@ function AutoMessages() {
         appendFiles: appendFormFiles,
         importRemoteFile,
         showToast: setAlert,
-        hintText: '\u041d\u0430\u0442\u0438\u0441\u043d\u0456\u0442\u044c Ctrl+V \u0443 \u043f\u043e\u043b\u0456 \u0442\u0435\u043a\u0441\u0442\u0443 \u0430\u0432\u0442\u043e\u043f\u043e\u0432\u0456\u0434\u043e\u043c\u043b\u0435\u043d\u043d\u044f, \u0449\u043e\u0431 \u0432\u0441\u0442\u0430\u0432\u0438\u0442\u0438 \u0444\u0430\u0439\u043b \u0437 \u0431\u0443\u0444\u0435\u0440\u0430.',
-        blockedText: '\u0414\u043e\u0441\u0442\u0443\u043f \u0434\u043e \u0431\u0443\u0444\u0435\u0440\u0430 \u0437\u0430\u0431\u043b\u043e\u043a\u043e\u0432\u0430\u043d\u043e. \u0421\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 Ctrl+V \u0443 \u043f\u043e\u043b\u0456 \u0442\u0435\u043a\u0441\u0442\u0443 \u0430\u0432\u0442\u043e\u043f\u043e\u0432\u0456\u0434\u043e\u043c\u043b\u0435\u043d\u043d\u044f.'
+        includeText: true,
+        useDesktopClipboard: true,
+        hintText: 'Буфер обміну порожній або не містить тексту чи підтримуваних файлів.',
+        blockedText: 'Доступ до буфера заблоковано. Спробуйте Ctrl+V у полі тексту автоповідомлення.'
     })
 
     const { isDragging, setIsDragging, dragHandlers } = useDragDropFiles({
@@ -1211,7 +1214,10 @@ function AutoMessages() {
                                     <tr key={msg.id} id={`auto-message-${msg.id}`} tabIndex={-1}
                                         className={`${isFollowup ? 'auto-followup-row' : ''} ${String(msg.id) === focusedMessage ? 'notification-target' : ''}`}>
                                         <td>
-                                            <strong>{getGroupName(msg.group_id)}</strong>
+                                            <div className="group-name-with-avatar">
+                                                <GroupAvatar groupId={msg.group_id} name={getGroupName(msg.group_id)} size={26} />
+                                                <strong>{getGroupName(msg.group_id)}</strong>
+                                            </div>
                                             {isFollowup && (
                                                 <span className="auto-followup-badge">{followupLabel}</span>
                                             )}
@@ -1236,7 +1242,7 @@ function AutoMessages() {
                                                 />
                                             ) : (
                                                 <div className="auto-message-preview">
-                                                    {msg.message || <span style={{ color: 'var(--text-secondary)' }}>Без тексту</span>}
+                                                    {stripTelegramFormatting(msg.message).trim() || <span style={{ color: 'var(--text-secondary)' }}>Без тексту</span>}
                                                 </div>
                                             )}
                                         </td>

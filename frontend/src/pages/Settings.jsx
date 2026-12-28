@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useLocation } from 'react-router-dom'
 import { AppSelect, TimePicker } from '../components/FormControls'
-import GroupAvatar from '../components/GroupAvatar'
+import GroupAvatar, { notifyGroupAvatarsRefreshed } from '../components/GroupAvatar'
 import TelegramAuthPanel from '../components/TelegramAuthPanel'
 import { useToast } from '../components/ToastProvider'
 import { getSearchVariations } from '../utils/search'
@@ -51,6 +51,7 @@ function Settings() {
     const [categories, setCategories] = useState([])
     const [loading, setLoading] = useState(false)
     const [isSyncing, setIsSyncing] = useState(false)
+    const [refreshingAvatars, setRefreshingAvatars] = useState(false)
     const [isCleaningCache, setIsCleaningCache] = useState(false)
     const [isCleaningStickers, setIsCleaningStickers] = useState(false)
     const [isOpeningCacheFolder, setIsOpeningCacheFolder] = useState(false)
@@ -784,6 +785,25 @@ function Settings() {
             }
         } catch (error) {
             logError(editingGroupId ? 'Помилка оновлення групи' : 'Помилка додавання групи', error)
+        }
+    }
+
+    // Примусове оновлення кешу аватарок усіх груп із Telegram
+    const refreshGroupAvatars = async () => {
+        if (refreshingAvatars) return
+        if (!isConnected) {
+            setAlert({ type: 'error', text: 'Спочатку авторизуйтесь в Telegram!' })
+            return
+        }
+        setRefreshingAvatars(true)
+        try {
+            const data = await api.post('/groups/avatars/refresh')
+            notifyGroupAvatarsRefreshed(data?.version || Date.now())
+            setAlert({ type: 'success', text: data?.message || 'Аватарки груп оновлено' })
+        } catch (err) {
+            setAlert({ type: 'error', text: err.message || 'Не вдалося оновити аватарки груп' })
+        } finally {
+            setRefreshingAvatars(false)
         }
     }
 
@@ -2010,6 +2030,14 @@ function Settings() {
                         />
                     </div>
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <button
+                            className="btn btn-secondary btn-sm"
+                            onClick={refreshGroupAvatars}
+                            disabled={refreshingAvatars || isSyncing}
+                            title="Очистити кеш і завантажити свіжі фото груп із Telegram"
+                        >
+                            {refreshingAvatars ? '🖼️ Оновлення...' : '🖼️ Оновити аватарки'}
+                        </button>
                         <button
                             className="btn btn-secondary btn-sm"
                             onClick={syncGroups}

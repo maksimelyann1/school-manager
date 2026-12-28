@@ -1,5 +1,6 @@
 # API для управління групами
 import asyncio
+import json
 import os
 import time
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -17,10 +18,10 @@ from pyrogram_client import pyrogram_manager
 
 router = APIRouter(prefix="/groups", tags=["Групи"])
 
-AVATAR_CACHE_TTL_SECONDS = 7 * 24 * 3600
-AVATAR_MISSING_TTL_SECONDS = 30 * 60
 _avatar_download_semaphore = asyncio.Semaphore(2)
-_avatar_missing_until: dict[int, float] = {}
+_avatar_missing_loaded = False
+_avatar_missing_ids: set[int] = set()
+_avatar_temp_retry_until: dict[int, float] = {}
 
 
 def _avatar_cache_dir() -> str:
@@ -33,6 +34,75 @@ def _avatar_cache_path(group_id: int) -> str:
     return os.path.join(_avatar_cache_dir(), f"{int(group_id)}.jpg")
 
 
+def _avatar_missing_file() -> str:
+    return os.path.join(_avatar_cache_dir(), "missing.json")
+
+
+def _load_missing_avatars() -> set[int]:
+    """Завантажує з диска список груп без аватарки, щоб не опитувати Telegram при кожному запуску."""
+    global _avatar_missing_loaded, _avatar_missing_ids
+    if _avatar_missing_loaded:
+        return _avatar_missing_ids
+    _avatar_missing_loaded = True
+    try:
+        path = _avatar_missing_file()
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, list):
+                _avatar_missing_ids = {int(x) for x in raw if str(x).isdigit()}
+    except Exception:
+        _avatar_missing_ids = set()
+    return _avatar_missing_ids
+
+
+def _save_missing_avatars():
+    try:
+        path = _avatar_missing_file()
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sorted(_avatar_missing_ids), f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _mark_avatar_missing(group_id: int):
+    _load_missing_avatars()
+    if group_id not in _avatar_missing_ids:
+        _avatar_missing_ids.add(group_id)
+        _save_missing_avatars()
+
+
+def _unmark_avatar_missing(group_id: int):
+    _load_missing_avatars()
+    if group_id in _avatar_missing_ids:
+        _avatar_missing_ids.discard(group_id)
+        _save_missing_avatars()
+
+
+def _clear_all_avatar_cache() -> int:
+    """Очищує кеш аватарок на диску та список груп без фото для повного оновлення."""
+    global _avatar_missing_loaded, _avatar_missing_ids
+    _avatar_missing_ids = set()
+    _avatar_missing_loaded = True
+    _avatar_temp_retry_until.clear()
+    removed = 0
+    cache_dir = _avatar_cache_dir()
+    try:
+        for entry in os.scandir(cache_dir):
+            if entry.is_file() and (entry.name.endswith(".jpg") or entry.name == "missing.json"):
+                try:
+                    os.remove(entry.path)
+                    if entry.name.endswith(".jpg"):
+                        removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
 def _parse_telegram_chat_id(raw_id: str):
     value = str(raw_id or "").strip()
     if value and (value.isdigit() or (value.startswith("-") and value[1:].isdigit())):
@@ -41,7 +111,8 @@ def _parse_telegram_chat_id(raw_id: str):
 
 
 def _remove_cached_avatar(group_id: int):
-    _avatar_missing_until.pop(group_id, None)
+    _unmark_avatar_missing(group_id)
+    _avatar_temp_retry_until.pop(group_id, None)
     try:
         path = _avatar_cache_path(group_id)
         if os.path.exists(path):
@@ -87,7 +158,7 @@ async def sync_telegram_groups(db: Session) -> dict:
         if added_count > 0 or updated_count > 0:
             db.commit()
 
-        _avatar_missing_until.clear()
+        _avatar_temp_retry_until.clear()
         print(f"[Sync] Синхронізація завершена: додано {added_count}, оновлено {updated_count}")
         return {"message": "Синхронізація успішна", "added_count": added_count, "updated_count": updated_count}
 
@@ -153,32 +224,50 @@ def update_groups_category(payload: GroupBulkCategoryUpdate, db: Session = Depen
     }
 
 
+@router.post("/avatars/refresh")
+async def refresh_group_avatars():
+    """Скидає локальний кеш аватарок, щоб програма підвантажила свіжі фото груп із Telegram."""
+    if not pyrogram_manager.is_connected or not pyrogram_manager.client:
+        raise HTTPException(
+            status_code=400,
+            detail="Telegram не підключено. Авторизуйтесь у Налаштуваннях, щоб оновити аватарки.",
+        )
+    cleared = _clear_all_avatar_cache()
+    version = int(time.time() * 1000)
+    return {
+        "success": True,
+        "cleared_count": cleared,
+        "version": version,
+        "message": "Кеш аватарок очищено — завантажуємо актуальні фото груп із Telegram",
+    }
+
+
 @router.get("/{group_id}/avatar")
 async def get_group_avatar(
     group_id: int,
     refresh: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
-    """Повертає круглу аватарку групи з локального кешу або завантажує її з Telegram."""
+    """Повертає круглу аватарку групи з постійного локального кешу або завантажує її з Telegram один раз."""
     group = db.query(Group).filter(Group.id == group_id).first()
     if not group:
         raise HTTPException(status_code=404, detail="Групу не знайдено")
 
     cache_path = _avatar_cache_path(group.id)
     now_ts = time.time()
+    # Постійний кеш на диску: якщо фото вже збережене — віддаємо миттєво без запитів до Telegram
     if not refresh and os.path.isfile(cache_path):
         try:
-            age = now_ts - os.path.getmtime(cache_path)
-            if age < AVATAR_CACHE_TTL_SECONDS and os.path.getsize(cache_path) > 0:
+            if os.path.getsize(cache_path) > 0:
                 return FileResponse(
                     cache_path,
                     media_type="image/jpeg",
-                    headers={"Cache-Control": "public, max-age=86400"},
+                    headers={"Cache-Control": "public, max-age=31536000"},
                 )
         except OSError:
             pass
 
-    if not refresh and _avatar_missing_until.get(group.id, 0) > now_ts:
+    if not refresh and (group.id in _load_missing_avatars() or _avatar_temp_retry_until.get(group.id, 0) > now_ts):
         raise HTTPException(status_code=404, detail="Аватарка групи відсутня")
 
     if not pyrogram_manager.is_connected or not pyrogram_manager.client:
@@ -186,7 +275,7 @@ async def get_group_avatar(
             return FileResponse(
                 cache_path,
                 media_type="image/jpeg",
-                headers={"Cache-Control": "public, max-age=3600"},
+                headers={"Cache-Control": "public, max-age=31536000"},
             )
         raise HTTPException(status_code=404, detail="Telegram не підключено")
 
@@ -195,14 +284,14 @@ async def get_group_avatar(
     tmp_path = f"{cache_path}.{os.getpid()}.{int(now_ts * 1000)}.tmp"
 
     async with _avatar_download_semaphore:
-        # Повторно перевіряємо кеш, якщо інший паралельний запит уже завантажив файл
+        # Повторно перевіряємо кеш, якщо паралельний запит уже зберіг файл
         if not refresh and os.path.isfile(cache_path):
             try:
-                if (time.time() - os.path.getmtime(cache_path)) < AVATAR_CACHE_TTL_SECONDS and os.path.getsize(cache_path) > 0:
+                if os.path.getsize(cache_path) > 0:
                     return FileResponse(
                         cache_path,
                         media_type="image/jpeg",
-                        headers={"Cache-Control": "public, max-age=86400"},
+                        headers={"Cache-Control": "public, max-age=31536000"},
                     )
             except OSError:
                 pass
@@ -217,30 +306,31 @@ async def get_group_avatar(
             photo = getattr(chat, "photo", None)
             file_id = getattr(photo, "small_file_id", None) or getattr(photo, "big_file_id", None)
             if not file_id:
-                _avatar_missing_until[group.id] = time.time() + AVATAR_MISSING_TTL_SECONDS
+                _mark_avatar_missing(group.id)
                 raise HTTPException(status_code=404, detail="У групи немає аватарки")
 
             downloaded = await client.download_media(file_id, file_name=tmp_path)
             if not downloaded or not os.path.isfile(downloaded) or os.path.getsize(downloaded) == 0:
-                _avatar_missing_until[group.id] = time.time() + AVATAR_MISSING_TTL_SECONDS
+                _avatar_temp_retry_until[group.id] = time.time() + 1800
                 raise HTTPException(status_code=404, detail="Не вдалося завантажити аватарку")
 
             os.replace(downloaded, cache_path)
-            _avatar_missing_until.pop(group.id, None)
+            _unmark_avatar_missing(group.id)
+            _avatar_temp_retry_until.pop(group.id, None)
             return FileResponse(
                 cache_path,
                 media_type="image/jpeg",
-                headers={"Cache-Control": "public, max-age=86400"},
+                headers={"Cache-Control": "public, max-age=31536000"},
             )
         except HTTPException:
             raise
         except FloodWait as err:
-            _avatar_missing_until[group.id] = time.time() + max(60, int(getattr(err, "value", 60)))
+            _avatar_temp_retry_until[group.id] = time.time() + max(60, int(getattr(err, "value", 60)))
             if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
                 return FileResponse(cache_path, media_type="image/jpeg")
             raise HTTPException(status_code=404, detail="Тимчасове обмеження Telegram")
         except Exception:
-            _avatar_missing_until[group.id] = time.time() + AVATAR_MISSING_TTL_SECONDS
+            _avatar_temp_retry_until[group.id] = time.time() + 1800
             if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
                 return FileResponse(cache_path, media_type="image/jpeg")
             raise HTTPException(status_code=404, detail="Аватарка недоступна")

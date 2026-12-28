@@ -100,8 +100,12 @@ function MessageComposer({
     }
 
     const handlePasteFromClipboard = () => {
-        pasteFromClipboard?.(true)
+        pasteFromClipboard?.(false, insertTextAtCursor)
     }
+
+    const handleMenuPaste = onMenuPaste || (pasteFromClipboard
+        ? () => pasteFromClipboard(false, insertTextAtCursor)
+        : undefined)
 
     const hasDrag = Boolean(dragHandlers)
     const hasFiles = existingFiles.length > 0 || files.length > 0
@@ -122,6 +126,7 @@ function MessageComposer({
                 <button
                     type="button"
                     className="btn btn-secondary btn-sm composer-file-btn"
+                    onMouseDown={(event) => event.preventDefault()}
                     onClick={handlePasteFromClipboard}
                     disabled={disabled}
                 >
@@ -262,7 +267,7 @@ function MessageComposer({
                     value={value}
                     onChange={(event) => updateValue(event.target.value)}
                     onPaste={onPaste}
-                    onMenuPaste={onMenuPaste}
+                    onMenuPaste={handleMenuPaste}
                     onContextMenu={onContextMenu}
                     rows={rows}
                     style={editorStyle}

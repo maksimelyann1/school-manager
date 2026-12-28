@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import FilePreviewChip from './FilePreviewChip'
 import { AppSelect, NumberStepper, TimePicker } from './FormControls'
+import GroupAvatar from './GroupAvatar'
 import MessageComposer from './MessageComposer'
 import StickerPreview from './StickerPreview'
 import { useToast } from './ToastProvider'
@@ -9,7 +10,8 @@ import { useApi } from '../hooks/useApi'
 import { useClipboardFiles } from '../hooks/useClipboardFiles'
 import { useDragDropFiles } from '../hooks/useDragDropFiles'
 import { clearDraft, readDraft, writeDraft } from '../utils/draftStorage'
-import { getFileName, getFileType, isServerFile, stickerKey, toServerFile } from '../utils/fileInputs'
+import { getFileName, getFileType, isServerFile, stickerKey, toServerFile, writeClipboardTextSafely } from '../utils/fileInputs'
+import { stripTelegramFormatting } from '../utils/telegramFormatting'
 
 const broadcastDraftKey = (id) => `broadcast_modal_${id}`
 
@@ -176,7 +178,9 @@ export default function UpcomingBroadcastModal({ item, onClose, onChanged }) {
         appendFiles: appendEditFiles,
         importRemoteFile: importEditRemoteFile,
         showToast,
-        hintText: 'Натисніть Ctrl+V у полі тексту, щоб вставити файл з буфера.',
+        includeText: true,
+        useDesktopClipboard: true,
+        hintText: 'Буфер обміну порожній або не містить тексту чи підтримуваних файлів.',
         blockedText: 'Доступ до буфера заблоковано. Спробуйте Ctrl+V у полі тексту.',
     })
 
@@ -300,6 +304,8 @@ export default function UpcomingBroadcastModal({ item, onClose, onChanged }) {
     if (!item) return null
 
     const displayMessage = details ? (details.message || '') : (item.message || '')
+    const plainDisplayMessage = stripTelegramFormatting(displayMessage)
+    const displayGroupId = details?.group_id || details?.group?.id || item.group_id || null
     const displayGroupName = details?.group?.name || item.group_name || 'Група'
     const files = details?.files || []
     const stickers = details?.stickers || []
@@ -308,13 +314,13 @@ export default function UpcomingBroadcastModal({ item, onClose, onChanged }) {
 
     const copyText = async () => {
         if (!displayMessage.trim()) return
-        try {
-            await navigator.clipboard.writeText(displayMessage)
+        const ok = await writeClipboardTextSafely(displayMessage)
+        if (ok) {
             setCopied(true)
             if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current)
             copyTimeoutRef.current = setTimeout(() => setCopied(false), 1800)
             showToast({ type: 'success', text: 'Текст розсилки скопійовано' })
-        } catch (_) {
+        } else {
             showToast({ type: 'warning', text: 'Не вдалося скопіювати текст у буфер обміну' })
         }
     }
@@ -495,8 +501,9 @@ export default function UpcomingBroadcastModal({ item, onClose, onChanged }) {
                 {/* Верхня шапка: назва й статуси зліва, кнопка закриття чітко у правому верхньому кутку */}
                 <div className="broadcast-modal-header">
                     <div className="broadcast-modal-heading-col">
-                        <h3 id="broadcast-modal-heading" className="broadcast-modal-title">
-                            {displayGroupName}
+                        <h3 id="broadcast-modal-heading" className="broadcast-modal-title group-name-with-avatar">
+                            <GroupAvatar groupId={displayGroupId} name={displayGroupName} size={30} />
+                            <span>{displayGroupName}</span>
                         </h3>
                         <div className="broadcast-modal-status-row">
                             <span className={`broadcast-pill ${isActive ? 'broadcast-pill-active' : 'broadcast-pill-paused'}`}>
@@ -675,8 +682,8 @@ export default function UpcomingBroadcastModal({ item, onClose, onChanged }) {
                                 onDoubleClick={startEditing}
                                 title="Подвійний клік для швидкого редагування"
                             >
-                                {displayMessage.trim()
-                                    ? displayMessage
+                                {plainDisplayMessage.trim()
+                                    ? plainDisplayMessage
                                     : <span className="broadcast-empty-text">Без тексту (лише вкладення)</span>}
                             </div>
 

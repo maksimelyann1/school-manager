@@ -218,6 +218,7 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
             
         upcoming_list.append({
             "id": am.id,
+            "group_id": group.id,
             "group_name": group.name,
             "message": am.message,
             "target_datetime": target_datetime,

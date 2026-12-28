@@ -5646,6 +5646,51 @@ button {
   min-width: 0;
 }
 
+/* Закріплення груп зірочкою зверху списку */
+.group-checkbox-item {
+  position: relative;
+}
+
+.group-checkbox-item.is-pinned {
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.group-pin-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.95rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.35;
+  transition: opacity 0.15s ease, color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+}
+
+.group-checkbox-item:hover .group-pin-btn,
+.group-pin-btn:focus-visible,
+.group-pin-btn.active {
+  opacity: 1;
+}
+
+.group-pin-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fde68a;
+  transform: scale(1.1);
+}
+
+.group-pin-btn.active {
+  color: #fbbf24;
+}
+
 .send-schedule-toggle.active {
   border-color: rgba(56, 189, 248, 0.65);
   background: rgba(14, 165, 233, 0.16);

@@ -134,6 +134,17 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
 
+    # Тихе автоочищення старих тимчасових файлів у import_cache (>14 днів), щоб диск не заповнювався
+    try:
+        from file_storage import cleanup_stale_import_cache
+        from logger import log_event
+        cache_cleanup = await asyncio.to_thread(cleanup_stale_import_cache, 14)
+        if cache_cleanup.get("deleted_count"):
+            freed_mb = round(cache_cleanup.get("freed_bytes", 0) / (1024 * 1024), 2)
+            log_event("INFO", "System", f"Автоочищення import_cache: видалено {cache_cleanup['deleted_count']} старих файлів ({freed_mb} МБ)")
+    except Exception:
+        pass
+
     # Network work starts independently; HTTP readiness never waits for integrations.
     background = [
         asyncio.create_task(_run_startup_service("telegram", _startup_telegram, 90)),
@@ -166,7 +177,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Менеджер Телеграм Груп",
     description="Веб-додаток для керування навчальним процесом (Pyrogram)",
-    version="2.25.0",
+    version="2.26.0",
     lifespan=lifespan
 )
 
@@ -286,7 +297,7 @@ else:
     @app.get("/")
     def root():
         return {
-            "message": "Менеджер Телеграм Груп API v2.25 (Pyrogram)",
+            "message": "Менеджер Телеграм Груп API v2.26 (Pyrogram)",
             "docs": "/docs",
             "warning": "Фронтенд не знайдено (немає папки dist)"
         }

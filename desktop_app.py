@@ -147,6 +147,56 @@ def _unique_import_name(filename: str) -> str:
     return f"{int(time.time())}_{uuid.uuid4().hex[:12]}_{stem}{ext}"
 
 
+def _open_windows_clipboard(user32) -> bool:
+    """Відкриває буфер обміну Windows із короткими повторами, якщо його на мить зайняла інша програма."""
+    for _ in range(4):
+        if user32.OpenClipboard(None):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _read_windows_clipboard_text() -> str:
+    """Читає Unicode-текст безпосередньо з буфера обміну Windows (CF_UNICODETEXT)."""
+    if sys.platform != "win32":
+        return ""
+
+    CF_UNICODETEXT = 13
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.c_bool
+    user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+    user32.IsClipboardFormatAvailable.restype = ctypes.c_bool
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+
+    if not _open_windows_clipboard(user32):
+        return ""
+
+    try:
+        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return ""
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr) or ""
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
 def _read_windows_clipboard_file_paths() -> list[str]:
     if sys.platform != "win32":
         return []
@@ -165,7 +215,7 @@ def _read_windows_clipboard_file_paths() -> list[str]:
     shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_uint]
     shell32.DragQueryFileW.restype = ctypes.c_uint
 
-    if not user32.OpenClipboard(None):
+    if not _open_windows_clipboard(user32):
         return []
 
     try:
@@ -191,10 +241,49 @@ def _read_windows_clipboard_file_paths() -> list[str]:
         user32.CloseClipboard()
 
 
-def _import_clipboard_files_to_cache() -> dict:
+def _import_clipboard_image_to_cache() -> list[dict]:
+    """Якщо в буфері Windows є скріншот/зображення (без тексту), зберігає його в import_cache як PNG."""
+    if sys.platform != "win32":
+        return []
+    try:
+        from PIL import Image, ImageGrab
+        grabbed = ImageGrab.grabclipboard()
+        if not isinstance(grabbed, Image.Image):
+            return []
+        import_dir = os.path.join(APP_DATA_DIR, "import_cache")
+        os.makedirs(import_dir, exist_ok=True)
+        filename = f"clipboard_{int(time.time())}.png"
+        stored_filename = _unique_import_name(filename)
+        target_path = os.path.abspath(os.path.join(import_dir, stored_filename))
+        grabbed.save(target_path, format="PNG")
+        size = os.path.getsize(target_path)
+        if size <= 0 or size > CLIPBOARD_IMPORT_MAX_BYTES:
+            try:
+                os.remove(target_path)
+            except OSError:
+                pass
+            return []
+        return [{
+            "source": "server",
+            "storage": "import",
+            "stored_filename": stored_filename,
+            "filename": filename,
+            "name": filename,
+            "type": "image/png",
+            "size": size,
+        }]
+    except Exception:
+        return []
+
+
+def _import_clipboard_files_to_cache(prefer_text_over_image: bool = True) -> dict:
     paths = _read_windows_clipboard_file_paths()
     if not paths:
-        return {"files": [], "skipped": []}
+        # Якщо в буфері є не порожній текст (наприклад, із Word/Excel/браузера), не імпортуємо побічне зображення
+        if prefer_text_over_image and _read_windows_clipboard_text().strip():
+            return {"files": [], "skipped": []}
+        image_files = _import_clipboard_image_to_cache()
+        return {"files": image_files, "skipped": []}
 
     import_dir = os.path.join(APP_DATA_DIR, "import_cache")
     os.makedirs(import_dir, exist_ok=True)
@@ -919,12 +1008,19 @@ class DesktopApi:
             log_launcher(f"Save log file dialog failed: {error}")
             return {"saved": False, "cancelled": False, "error": str(error)}
 
-    def import_clipboard_files(self):
+    def import_clipboard_files(self, files_only=False):
         try:
-            return _import_clipboard_files_to_cache()
+            return _import_clipboard_files_to_cache(prefer_text_over_image=not bool(files_only))
         except Exception as error:
             log_launcher(f"Clipboard file import failed: {error}")
             return {"files": [], "skipped": [], "error": str(error)}
+
+    def read_clipboard_text(self):
+        try:
+            return {"text": _read_windows_clipboard_text()}
+        except Exception as error:
+            log_launcher(f"Clipboard text read failed: {error}")
+            return {"text": "", "error": str(error)}
 
     def open_external_url(self, url):
         try:

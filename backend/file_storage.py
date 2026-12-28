@@ -255,6 +255,31 @@ def cache_status(used_template_files: set[str], used_auto_message_files: set[str
     return status
 
 
+def cleanup_stale_import_cache(max_age_days: int = 14) -> dict:
+    """Тихо видаляє старі тимчасові файли в import_cache (старші за max_age_days), не чіпаючи активні."""
+    ensure_storage_dirs()
+    max_age_seconds = max(1, int(max_age_days)) * 24 * 3600
+    now = time.time()
+    deleted_count = 0
+    freed_bytes = 0
+    if not os.path.exists(IMPORT_CACHE_DIR):
+        return {"deleted_count": 0, "freed_bytes": 0}
+
+    for entry in os.scandir(IMPORT_CACHE_DIR):
+        if not entry.is_file():
+            continue
+        try:
+            stat = entry.stat()
+            if now - stat.st_mtime > max_age_seconds:
+                size = stat.st_size
+                os.remove(entry.path)
+                deleted_count += 1
+                freed_bytes += size
+        except OSError:
+            pass
+    return {"deleted_count": deleted_count, "freed_bytes": freed_bytes}
+
+
 def clear_directory(path: str):
     if os.path.exists(path):
         shutil.rmtree(path, ignore_errors=True)

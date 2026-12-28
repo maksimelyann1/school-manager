@@ -565,7 +565,14 @@ function RichTelegramEditor({
 
         event.preventDefault()
         const text = event.clipboardData?.getData('text/plain') || ''
-        insertPlainText(text)
+        if (text) {
+            insertPlainText(text)
+            return
+        }
+        // Якщо WebView2 не передав файли у clipboardData (наприклад, CF_HDROP з Провідника Windows) — пробуємо десктопний буфер
+        if (onMenuPaste) {
+            void onMenuPaste()
+        }
     }
 
     const handleMenuPaste = async () => {
@@ -633,6 +640,8 @@ function RichTelegramEditor({
         insertText: insertPlainText,
         applyFormat,
         menuPaste: handleMenuPaste,
+        undo: undoChange,
+        redo: redoChange,
         get value() {
             return lastValueRef.current
         },

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { readClipboardTextSafely, writeClipboardTextSafely } from '../utils/fileInputs'
 import {
     TELEGRAM_FORMATS,
     applyTelegramFormatToElement,
@@ -144,29 +145,41 @@ function AppContextMenu() {
 
         const copySelection = async () => {
             const text = getSelectedText(editableTarget) || menu.selectedText
-            if (text && navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(text)
-            } else {
-                document.execCommand('copy')
+            try {
+                if (text) {
+                    await writeClipboardTextSafely(text)
+                } else {
+                    document.execCommand('copy')
+                }
+            } catch (_) {
+                // Ігноруємо помилку доступу до буфера
             }
             setMenu(null)
         }
 
         const pasteClipboard = async () => {
             focusTarget()
-            if (editableTarget?.__telegramEditorApi?.menuPaste) {
-                const handled = await editableTarget.__telegramEditorApi.menuPaste()
-                if (handled !== false) {
-                    setMenu(null)
-                    return
+            try {
+                if (editableTarget?.__telegramEditorApi?.menuPaste) {
+                    const handled = await editableTarget.__telegramEditorApi.menuPaste()
+                    if (handled !== false) {
+                        setMenu(null)
+                        return
+                    }
                 }
-            }
 
-            if (navigator.clipboard?.readText) {
-                const text = await navigator.clipboard.readText()
-                insertTextIntoEditable(editableTarget, text)
-            } else {
-                document.execCommand('paste')
+                const text = await readClipboardTextSafely()
+                if (text) {
+                    insertTextIntoEditable(editableTarget, text)
+                } else {
+                    document.execCommand('paste')
+                }
+            } catch (_) {
+                try {
+                    document.execCommand('paste')
+                } catch (__) {
+                    // Ігноруємо обмеження браузера
+                }
             }
             setMenu(null)
         }

@@ -881,13 +881,18 @@ async def import_url_file(payload: ImportUrlRequest):
         raise HTTPException(status_code=400, detail="Підтримуються тільки http/https посилання")
 
     timeout = httpx.Timeout(60.0, connect=10.0)
-    headers = {"User-Agent": "SchoolManager/2.25"}
+    headers = {"User-Agent": "SchoolManager/2.26"}
 
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, headers=headers) as client:
             async with client.stream("GET", payload.url) as response:
                 response.raise_for_status()
-                content_type = (response.headers.get("content-type") or "application/octet-stream").split(";")[0]
+                content_type = (response.headers.get("content-type") or "application/octet-stream").split(";")[0].strip().lower()
+                if content_type in {"text/html", "application/xhtml+xml"}:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Посилання веде на веб-сторінку, а не на файл",
+                    )
                 length = int(response.headers.get("content-length") or 0)
                 if length > MAX_REMOTE_IMPORT_BYTES:
                     raise HTTPException(status_code=413, detail="Файл занадто великий для імпорту")

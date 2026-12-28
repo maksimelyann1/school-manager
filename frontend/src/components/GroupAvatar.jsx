@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { API_URL } from '../api/client'
 
+const AVATAR_VERSION_STORAGE_KEY = 'group_avatar_version'
+const AVATAR_REFRESH_EVENT = 'group-avatars-refreshed'
+
 // Палітра градієнтів у стилі Telegram для груп без власного фото
 const AVATAR_GRADIENTS = [
     ['#6366f1', '#8b5cf6'],
@@ -11,6 +14,25 @@ const AVATAR_GRADIENTS = [
     ['#14b8a6', '#0d9488'],
     ['#8b5cf6', '#d946ef'],
 ]
+
+function readAvatarVersion() {
+    try {
+        return window.localStorage.getItem(AVATAR_VERSION_STORAGE_KEY) || ''
+    } catch {
+        return ''
+    }
+}
+
+// Сповіщає всі відкриті компоненти про оновлення кешу аватарок
+export function notifyGroupAvatarsRefreshed(version) {
+    const next = String(version || Date.now())
+    try {
+        window.localStorage.setItem(AVATAR_VERSION_STORAGE_KEY, next)
+    } catch {
+        // Ігноруємо обмеження localStorage
+    }
+    window.dispatchEvent(new CustomEvent(AVATAR_REFRESH_EVENT, { detail: next }))
+}
 
 function extractInitials(name) {
     const cleaned = String(name || '')
@@ -35,19 +57,33 @@ function pickGradient(seed) {
     return `linear-gradient(135deg, ${from}, ${to})`
 }
 
-// Кругла аватарка Telegram-групи з кешуванням і кольоровим fallback-кружечком
+// Кругла аватарка Telegram-групи з постійним локальним кешем і кольоровим fallback-кружечком
 export default function GroupAvatar({ groupId, name = '', size = 34, className = '' }) {
     const [failed, setFailed] = useState(false)
     const [loaded, setLoaded] = useState(false)
+    const [version, setVersion] = useState(() => readAvatarVersion())
+
+    useEffect(() => {
+        const onRefreshed = (event) => {
+            setVersion(String(event?.detail || readAvatarVersion() || Date.now()))
+            setFailed(false)
+            setLoaded(false)
+        }
+        window.addEventListener(AVATAR_REFRESH_EVENT, onRefreshed)
+        return () => window.removeEventListener(AVATAR_REFRESH_EVENT, onRefreshed)
+    }, [])
 
     useEffect(() => {
         setFailed(false)
         setLoaded(false)
-    }, [groupId])
+    }, [groupId, version])
 
     const initials = useMemo(() => extractInitials(name), [name])
     const gradient = useMemo(() => pickGradient(groupId || name), [groupId, name])
     const canLoadImage = Boolean(groupId) && !failed
+    const avatarSrc = canLoadImage
+        ? `${API_URL}/groups/${groupId}/avatar${version ? `?v=${encodeURIComponent(version)}` : ''}`
+        : ''
 
     return (
         <span
@@ -66,7 +102,7 @@ export default function GroupAvatar({ groupId, name = '', size = 34, className =
             {canLoadImage && (
                 <img
                     className={`group-avatar-img ${loaded ? 'is-loaded' : ''}`}
-                    src={`${API_URL}/groups/${groupId}/avatar`}
+                    src={avatarSrc}
                     alt=""
                     loading="lazy"
                     decoding="async"

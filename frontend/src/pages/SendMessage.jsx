@@ -15,8 +15,20 @@ import { useClipboardFiles } from '../hooks/useClipboardFiles'
 import { useDragDropFiles } from '../hooks/useDragDropFiles'
 import { useApi } from '../hooks/useApi'
 import { getFileName, getFileType, isServerFile, stickerKey, toServerFile } from '../utils/fileInputs'
+import { stripTelegramFormatting } from '../utils/telegramFormatting'
 
 const SEND_MESSAGE_DRAFT_KEY = 'send_message'
+const PINNED_GROUPS_STORAGE_KEY = 'pinnedGroupIds'
+const LAST_SELECTED_GROUPS_STORAGE_KEY = 'lastSelectedGroupIds'
+
+const readIdListStorage = (key) => {
+    try {
+        const raw = JSON.parse(localStorage.getItem(key) || '[]')
+        return Array.isArray(raw) ? raw.map(Number).filter(Number.isFinite) : []
+    } catch {
+        return []
+    }
+}
 
 // URL бекенду
 const HISTORY_RETENTION_DAYS = 7
@@ -87,6 +99,9 @@ function SendMessage() {
     const [renameCategoryName, setRenameCategoryName] = useState('')
     const [draggedGroupIds, setDraggedGroupIds] = useState([])
     const [dragOverCategory, setDragOverCategory] = useState(null)
+    // Закріплені зірочкою групи (зверху списку) та останні вибрані для швидкого повтору
+    const [pinnedGroupIds, setPinnedGroupIds] = useState(() => readIdListStorage(PINNED_GROUPS_STORAGE_KEY))
+    const [lastSelectedGroupIds, setLastSelectedGroupIds] = useState(() => readIdListStorage(LAST_SELECTED_GROUPS_STORAGE_KEY))
     // Стан відкладеного повідомлення в Telegram
     const [isScheduled, setIsScheduled] = useState(() => Boolean(initialDraft?.isScheduled))
     const [scheduleDate, setScheduleDate] = useState(() => initialDraft?.scheduleDate || '')
@@ -97,7 +112,7 @@ function SendMessage() {
     const fileInputRef = useRef(null)
     const dropZoneRef = useRef(null)
 
-    // Фільтровані групи по категорії та пошуку
+    // Фільтровані групи по категорії та пошуку (закріплені зірочкою завжди зверху)
     const filteredGroups = groups.filter(g => {
         const matchesCategory = categoryFilter === null
             ? true
@@ -112,7 +127,35 @@ function SendMessage() {
         const groupName = g.name.toLowerCase();
         
         return searchVars.some(term => groupName.includes(term));
+    }).sort((a, b) => {
+        const aPinned = pinnedGroupIds.includes(a.id) ? 0 : 1
+        const bPinned = pinnedGroupIds.includes(b.id) ? 0 : 1
+        return aPinned - bPinned
     });
+
+    const availableLastSelectedIds = lastSelectedGroupIds.filter(id => groups.some(g => g.id === id))
+
+    // Закріпити або відкріпити групу зірочкою
+    const togglePinGroup = (groupId, event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        setPinnedGroupIds(prev => {
+            const next = prev.includes(groupId)
+                ? prev.filter(id => id !== groupId)
+                : [groupId, ...prev]
+            try {
+                localStorage.setItem(PINNED_GROUPS_STORAGE_KEY, JSON.stringify(next))
+            } catch (_) {}
+            return next
+        })
+    }
+
+    // Швидко відновити попередній набір вибраних груп
+    const restoreLastSelectedGroups = () => {
+        if (availableLastSelectedIds.length === 0) return
+        setSelectedGroups(availableLastSelectedIds)
+        setIsGroupsExpanded(true)
+    }
 
     // Завантаження історії та очищення старих записів
     useEffect(() => {
@@ -422,8 +465,8 @@ function SendMessage() {
         showToast: setAlert,
         includeText: true,
         useDesktopClipboard: true,
-        hintText: '\u041d\u0430\u0442\u0438\u0441\u043d\u0456\u0442\u044c Ctrl+V \u0443 \u043f\u043e\u043b\u0456 \u043f\u043e\u0432\u0456\u0434\u043e\u043c\u043b\u0435\u043d\u043d\u044f, \u0449\u043e\u0431 \u0432\u0441\u0442\u0430\u0432\u0438\u0442\u0438 \u0444\u0430\u0439\u043b\u0438 \u0437 \u0431\u0443\u0444\u0435\u0440\u0430.',
-        blockedText: '\u0414\u043e\u0441\u0442\u0443\u043f \u0434\u043e \u0431\u0443\u0444\u0435\u0440\u0430 \u0437\u0430\u0431\u043b\u043e\u043a\u043e\u0432\u0430\u043d\u043e. \u0421\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 Ctrl+V \u0443 \u043f\u043e\u043b\u0456 \u043f\u043e\u0432\u0456\u0434\u043e\u043c\u043b\u0435\u043d\u043d\u044f.'
+        hintText: 'Буфер обміну порожній або не містить тексту чи підтримуваних файлів.',
+        blockedText: 'Доступ до буфера заблоковано. Спробуйте Ctrl+V у полі повідомлення.'
     })
 
     const { isDragging, setIsDragging, dragHandlers } = useDragDropFiles({
@@ -523,11 +566,29 @@ function SendMessage() {
         e.stopPropagation()
         textareaRef.current?.focus()
         setCategoryContextMenu(null)
-        setContextMenu({ x: e.clientX, y: e.clientY })
+        const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 230))
+        const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 310))
+        setContextMenu({ x, y })
     }
 
     const runTextCommand = (command) => {
-        textareaRef.current?.focus()
+        const editor = textareaRef.current
+        editor?.focus?.()
+        if (command === 'undo' && editor?.undo) {
+            editor.undo()
+            setContextMenu(null)
+            return
+        }
+        if (command === 'redo' && editor?.redo) {
+            editor.redo()
+            setContextMenu(null)
+            return
+        }
+        if (command === 'selectAll' && editor?.select) {
+            editor.select()
+            setContextMenu(null)
+            return
+        }
         document.execCommand(command)
         setTimeout(() => {
             if (textareaRef.current) setMessage(textareaRef.current.value)
@@ -716,6 +777,14 @@ function SendMessage() {
                             : `Відправлено у ${successCount} з ${result.results.length} груп${elapsed}. Помилки: ${failedNames}`
                     })
                 }
+                // Зберігаємо останні вибрані групи для кнопки «↺ Останні»
+                if (selectedGroups.length > 0) {
+                    const savedIds = [...new Set(selectedGroups)]
+                    setLastSelectedGroupIds(savedIds)
+                    try {
+                        localStorage.setItem(LAST_SELECTED_GROUPS_STORAGE_KEY, JSON.stringify(savedIds))
+                    } catch (_) {}
+                }
                 setMessage('')
                 setSelectedGroups([])
                 setSelectedFiles([])
@@ -849,6 +918,16 @@ function SendMessage() {
                         />
                     </div>
                     <div className="btn-group">
+                        {availableLastSelectedIds.length > 0 && (
+                            <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={restoreLastSelectedGroups}
+                                title="Повернути групи, в які ви відправляли минулого разу"
+                            >
+                                ↺ Останні ({availableLastSelectedIds.length})
+                            </button>
+                        )}
                         <button className="btn btn-secondary btn-sm" onClick={selectAll}>
                             Вибрати всі
                         </button>
@@ -965,13 +1044,15 @@ function SendMessage() {
                         ) : (
                             <>
                                 <div className="group-checkbox-list">
-                                    {filteredGroups.map(group => (
+                                    {filteredGroups.map(group => {
+                                        const isPinned = pinnedGroupIds.includes(group.id)
+                                        return (
                                         <label
                                             key={group.id}
                                             draggable={true}
                                             onDragStart={(e) => handleGroupDragStart(e, group.id)}
                                             onDragEnd={handleGroupDragEnd}
-                                            className={`group-checkbox-item ${selectedGroups.includes(group.id) ? 'selected' : ''}`}
+                                            className={`group-checkbox-item ${selectedGroups.includes(group.id) ? 'selected' : ''} ${isPinned ? 'is-pinned' : ''}`}
                                             style={{ cursor: 'grab' }}
                                         >
                                             <input
@@ -981,7 +1062,7 @@ function SendMessage() {
                                             />
                                             <GroupAvatar groupId={group.id} name={group.name} size={36} />
                                             <div style={{ minWidth: 0, overflow: 'hidden', flex: 1 }}>
-                                                <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', wordBreak: 'break-word', overflowWrap: 'anywhere' }}>
+                                                <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', wordBreak: 'break-word', overflowWrap: 'anywhere', paddingRight: '20px' }}>
                                                     {group.name}
                                                     {group.category_name && (
                                                         <span className="category-badge">{group.category_name}</span>
@@ -993,8 +1074,18 @@ function SendMessage() {
                                                     </div>
                                                 )}
                                             </div>
+                                            <button
+                                                type="button"
+                                                className={`group-pin-btn ${isPinned ? 'active' : ''}`}
+                                                onClick={(e) => togglePinGroup(group.id, e)}
+                                                title={isPinned ? 'Відкріпити групу' : 'Закріпити групу зверху'}
+                                                aria-label={isPinned ? `Відкріпити ${group.name}` : `Закріпити ${group.name} зверху`}
+                                            >
+                                                {isPinned ? '★' : '☆'}
+                                            </button>
                                         </label>
-                                    ))}
+                                        )
+                                    })}
                                 </div>
                                 {categoryFilter === null && !searchQuery && isGroupsExpanded && (
                                     <div style={{ textAlign: 'center', marginTop: '16px' }}>
@@ -1064,6 +1155,7 @@ function SendMessage() {
                     <div
                         className="context-menu"
                         style={{ left: contextMenu.x, top: contextMenu.y }}
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={(e) => e.stopPropagation()}
                     >
                         <button type="button" onClick={() => runTextCommand('undo')}>{'\u0421\u043a\u0430\u0441\u0443\u0432\u0430\u0442\u0438'}</button>
@@ -1267,7 +1359,7 @@ function SendMessage() {
                                             </td>
                                             <td style={{ maxWidth: '340px', overflow: 'hidden' }}>
                                                 {item.message ? (() => {
-                                                    const plainMessage = String(item.message).replace(/<\/?[^>]+>/g, '');
+                                                    const plainMessage = stripTelegramFormatting(item.message).trim();
                                                     return (
                                                     <div style={{ minWidth: 0, maxWidth: '100%' }}>
                                                         <div style={{ 

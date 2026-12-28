@@ -159,8 +159,10 @@ function Templates() {
         appendFiles: appendFormFiles,
         importRemoteFile,
         showToast: setAlert,
-        hintText: '\u041d\u0430\u0442\u0438\u0441\u043d\u0456\u0442\u044c Ctrl+V \u0443 \u043f\u043e\u043b\u0456 \u0442\u0435\u043a\u0441\u0442\u0443 \u0448\u0430\u0431\u043b\u043e\u043d\u0430, \u0449\u043e\u0431 \u0432\u0441\u0442\u0430\u0432\u0438\u0442\u0438 \u0444\u0430\u0439\u043b \u0437 \u0431\u0443\u0444\u0435\u0440\u0430.',
-        blockedText: '\u0414\u043e\u0441\u0442\u0443\u043f \u0434\u043e \u0431\u0443\u0444\u0435\u0440\u0430 \u0437\u0430\u0431\u043b\u043e\u043a\u043e\u0432\u0430\u043d\u043e. \u0421\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 Ctrl+V \u0443 \u043f\u043e\u043b\u0456 \u0442\u0435\u043a\u0441\u0442\u0443 \u0448\u0430\u0431\u043b\u043e\u043d\u0430.'
+        includeText: true,
+        useDesktopClipboard: true,
+        hintText: 'Буфер обміну порожній або не містить тексту чи підтримуваних файлів.',
+        blockedText: 'Доступ до буфера заблоковано. Спробуйте Ctrl+V у полі тексту шаблона.'
     })
 
     const { isDragging, setIsDragging, dragHandlers } = useDragDropFiles({

@@ -219,6 +219,7 @@ class AppLogResponse(BaseModel):
 # === Схеми для Дашборду ===
 class UpcomingMessageResponse(BaseModel):
     id: int
+    group_id: Optional[int] = None
     group_name: str
     message: str
     target_datetime: str  # ISO format string
