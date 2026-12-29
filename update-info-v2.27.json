@@ -1,0 +1,13 @@
+{
+  "latest_version": "2.27",
+  "download_url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.27/SchoolManager_Setup.exe",
+  "changelog": "• Вбудований ШІ-агент School Manager (кнопка «✦ ШІ-агент» справа внизу або Alt+A): плаваюча бічна панель із перемикачем моделі Gemini, збереженням історії розмов у локальній базі даних та швидкими командами.\n• Повне керування програмою (28 інструментів): агент бачить сьогоднішні уроки й розклад Logika, перевіряє «хто зараз відсутній», керує календарем і задачами, додає учнів на відпрацювання, переносить уроки, керує автоповідомленнями, шаблонами та відкладеними повідомленнями Telegram.\n• Безпечне підтвердження важливих дій: будь-яка відправка в Telegram (одразу чи у «Відкладені»), відправка звіту батькам, створення авторозсилок або видалення показується на інтерактивній картці з можливістю підправити текст/час і кнопкою «✅ Підтвердити».",
+  "downloads": {
+    "windows": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.27/SchoolManager_Setup.exe"
+    },
+    "macos": {
+      "url": "https://github.com/maksimelyann1/school-manager/releases/download/V2.27/SchoolManager-macOS-unsigned.dmg"
+    }
+  }
+}

@@ -9,6 +9,7 @@ import Templates from './pages/Templates'
 import Logs from './pages/Logs'
 import Info from './pages/Info'
 import ErrorBoundary from './components/ErrorBoundary'
+import AiAgentDrawer from './components/AiAgentDrawer'
 import AppContextMenu from './components/AppContextMenu'
 import NotificationNavigation from './components/NotificationNavigation'
 import TelegramAuthPanel from './components/TelegramAuthPanel'
@@ -146,6 +147,7 @@ function App() {
                 </main>
             </div>
             <AuthGate />
+            <AiAgentDrawer />
             <AppContextMenu />
             </StartupStatusProvider>
         </BrowserRouter>

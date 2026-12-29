@@ -10,8 +10,12 @@ import asyncio
 from startup_state import startup_state
 
 from database import engine, Base, SessionLocal, ensure_schema_migrations
-from models import Group, BotSettings, AutoMessage, Template, Category, LogikaSettings, ParentReportLesson, ParentReportLogikaSlot
-from routers import groups, settings, messages, auto_messages, templates, categories, logs, dashboard, files, stickers, parents_report, ai, logika
+from models import (
+    Group, BotSettings, AutoMessage, Template, Category, LogikaSettings,
+    ParentReportLesson, ParentReportLogikaSlot,
+    AiAgentChat, AiAgentMessage, AiAgentPendingAction,
+)
+from routers import groups, settings, messages, auto_messages, templates, categories, logs, dashboard, files, stickers, parents_report, ai, ai_agent, logika
 from routers import system
 from routers import tasks
 from routers import planner_google
@@ -177,7 +181,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Менеджер Телеграм Груп",
     description="Веб-додаток для керування навчальним процесом (Pyrogram)",
-    version="2.26.0",
+    version="2.27.0",
     lifespan=lifespan
 )
 
@@ -216,6 +220,7 @@ app.include_router(files.router, prefix="/api")
 app.include_router(stickers.router, prefix="/api")
 app.include_router(parents_report.router, prefix="/api")
 app.include_router(ai.router, prefix="/api")
+app.include_router(ai_agent.router, prefix="/api")
 app.include_router(logika.router, prefix="/api")
 app.include_router(tasks.router, prefix="/api")
 app.include_router(planner_google.router, prefix="/api")
@@ -297,7 +302,7 @@ else:
     @app.get("/")
     def root():
         return {
-            "message": "Менеджер Телеграм Груп API v2.26 (Pyrogram)",
+            "message": "Менеджер Телеграм Груп API v2.27 (Pyrogram)",
             "docs": "/docs",
             "warning": "Фронтенд не знайдено (немає папки dist)"
         }

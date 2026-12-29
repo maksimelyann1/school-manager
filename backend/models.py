@@ -310,3 +310,58 @@ class LogikaSettings(Base):
     last_sync_count = Column(Integer, default=0, nullable=False)
     last_error = Column(Text, nullable=True)
     updated_at = Column(String, nullable=True)
+
+
+class AiAgentChat(Base):
+    """Сесія чату вбудованого ШІ-агента"""
+    __tablename__ = "ai_agent_chats"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False, default="Новий чат")
+    created_at = Column(String, nullable=False)
+    updated_at = Column(String, nullable=False)
+
+    messages = relationship(
+        "AiAgentMessage",
+        back_populates="chat",
+        cascade="all, delete-orphan",
+        order_by="AiAgentMessage.id",
+    )
+    pending_actions = relationship(
+        "AiAgentPendingAction",
+        back_populates="chat",
+        cascade="all, delete-orphan",
+        order_by="AiAgentPendingAction.id",
+    )
+
+
+class AiAgentMessage(Base):
+    """Повідомлення у діалозі з ШІ-агентом"""
+    __tablename__ = "ai_agent_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    chat_id = Column(Integer, ForeignKey("ai_agent_chats.id", ondelete="CASCADE"), nullable=False, index=True)
+    role = Column(String, nullable=False)  # user | assistant
+    content = Column(Text, nullable=False, default="")
+    tool_calls_json = Column(Text, nullable=True)  # JSON-масив виконаних кроків для відображення
+    created_at = Column(String, nullable=False)
+
+    chat = relationship("AiAgentChat", back_populates="messages")
+
+
+class AiAgentPendingAction(Base):
+    """Дія ШІ-агента, яка потребує явного підтвердження користувача перед виконанням"""
+    __tablename__ = "ai_agent_pending_actions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    chat_id = Column(Integer, ForeignKey("ai_agent_chats.id", ondelete="CASCADE"), nullable=False, index=True)
+    action_type = Column(String, nullable=False)  # send_telegram | update_scheduled | delete_scheduled | send_report | create_auto_message | delete_auto_message | delete_template | delete_task
+    title = Column(String, nullable=False)
+    summary = Column(Text, nullable=False, default="")
+    payload_json = Column(Text, nullable=False, default="{}")
+    status = Column(String, nullable=False, default="pending")  # pending | confirmed | cancelled | failed
+    result_text = Column(Text, nullable=True)
+    created_at = Column(String, nullable=False)
+    resolved_at = Column(String, nullable=True)
+
+    chat = relationship("AiAgentChat", back_populates="pending_actions")
